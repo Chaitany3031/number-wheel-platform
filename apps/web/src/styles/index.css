@@ -1,0 +1,32 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  .bg-wood-texture {
+    background-color: #211107;
+    background-image:
+      radial-gradient(circle at 50% 35%, rgba(180, 105, 35, 0.2) 0%, rgba(18, 9, 4, 0.92) 72%),
+      repeating-linear-gradient(
+        8deg,
+        rgba(255, 215, 140, 0.025) 0px,
+        rgba(255, 215, 140, 0.025) 2px,
+        rgba(0, 0, 0, 0.14) 2px,
+        rgba(0, 0, 0, 0.14) 8px
+      );
+  }
+
+  .gold-text-glow {
+    background: linear-gradient(180deg, #fff6c9 0%, #f5c542 48%, #c97a08 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 2px 6px rgba(245, 158, 11, 0.45));
+  }
+
+  .gold-border-panel {
+    border: 1.5px solid rgba(234, 179, 8, 0.45);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 240, 170, 0.15),
+      0 10px 25px -5px rgba(0, 0, 0, 0.7);
+  }
+}
