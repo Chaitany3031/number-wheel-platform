@@ -60,7 +60,7 @@ function resolveWsUrl(token: string | null): string {
 }
 
 export function GameSyncProvider({ children }: { children: React.ReactNode }) {
-  const { user, setWallet, forceClearAuth } = useAuth();
+  const { user, setWallet, refreshMe, forceClearAuth } = useAuth();
   const { pushToast } = useToast();
 
   const [connected, setConnected] = useState(false);
@@ -136,17 +136,22 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [round]);
 
-  // WebSocket live connection
+  // WebSocket live connection (with bounded retries when running on serverless hosts without VITE_WS_URL)
   useEffect(() => {
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let failedAttempts = 0;
+    const isServerlessOrigin =
+      !import.meta.env.VITE_WS_URL && window.location.hostname.endsWith('.vercel.app');
 
     const connect = () => {
       if (closedByEffect) return;
+      if (isServerlessOrigin && failedAttempts >= 1) return;
       const ws = new WebSocket(resolveWsUrl(getStoredToken()));
       wsRef.current = ws;
 
       ws.onopen = () => {
+        failedAttempts = 0;
         setConnected(true);
       };
 
@@ -231,7 +236,8 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
 
       ws.onclose = () => {
         setConnected(false);
-        if (!closedByEffect) {
+        failedAttempts += 1;
+        if (!closedByEffect && !(isServerlessOrigin && failedAttempts >= 1)) {
           reconnectTimer = setTimeout(connect, 1500);
         }
       };
@@ -245,6 +251,45 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
       wsRef.current = null;
     };
   }, [user?.id, forceClearAuth, pushToast, setWallet]);
+
+  // HTTP state polling fallback when WebSocket is disconnected (e.g. serverless preview)
+  useEffect(() => {
+    if (connected) return;
+    let lastSettledRoundId: string | null = null;
+    const poll = async () => {
+      try {
+        const snap = await apiFetch<{
+          serverNow: number;
+          round: PublicGameRound | null;
+          config: GameConfig;
+          recentResults: GameResultRecord[];
+          onlineCount: number;
+          myPredictions?: PlayerPrediction[];
+        }>('/api/game/state');
+        updateClockOffset(snap.serverNow);
+        setRound(snap.round);
+        setConfig(snap.config);
+        setRecentResults(snap.recentResults);
+        setOnlineCount(Math.max(1, snap.onlineCount));
+        if (snap.myPredictions) {
+          setMyPredictions(snap.myPredictions);
+        }
+        if (
+          user &&
+          snap.round &&
+          snap.round.status === 'RESULT_DECLARED' &&
+          lastSettledRoundId !== snap.round.id
+        ) {
+          lastSettledRoundId = snap.round.id;
+          void refreshMe();
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    const id = setInterval(() => void poll(), 1500);
+    return () => clearInterval(id);
+  }, [connected, user, refreshMe]);
 
   return (
     <GameSyncContext.Provider

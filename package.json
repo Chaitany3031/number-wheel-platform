@@ -2,6 +2,9 @@
   "name": "number-wheel-platform",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "Free-to-play single-server multiplayer 0-9 number wheel platform with centralized Super Admin control",
   "workspaces": [
     "packages/shared",

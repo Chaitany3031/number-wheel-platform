@@ -53,6 +53,20 @@ export class GameEngine {
     }
   }
 
+  async syncClock(): Promise<void> {
+    if (!this.currentRound) {
+      await this.restoreOrInitialize();
+    }
+    for (let i = 0; i < 6; i++) {
+      const beforeId = this.currentRound?.id;
+      const beforeStatus = this.currentRound?.status;
+      await this.onTick();
+      if (this.currentRound?.id === beforeId && this.currentRound?.status === beforeStatus) {
+        break;
+      }
+    }
+  }
+
   getSnapshot(userId?: string | null): {
     serverNow: number;
     round: PublicGameRound | null;

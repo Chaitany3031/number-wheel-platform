@@ -30,6 +30,7 @@ export interface PlatformServerContext {
 export async function createPlatformServer(opts?: {
   db?: DatabaseSync;
   autoStartEngine?: boolean;
+  serverlessSync?: boolean;
 }): Promise<PlatformServerContext> {
   const db = opts?.db ?? getDb();
   await seedInitialData(db);
@@ -68,6 +69,17 @@ export async function createPlatformServer(opts?: {
     })
   );
   app.use(express.json({ limit: '256kb' }));
+
+  if (opts?.serverlessSync) {
+    app.use('/api', async (_req, _res, next) => {
+      try {
+        await engine.syncClock();
+        next();
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
 
   app.use('/api', createPublicRoutes(db, engine));
   app.use('/api/auth', createAuthRoutes(db, authProvider, middleware.requireAuth));

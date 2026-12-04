@@ -90,10 +90,10 @@ export const Navbar: React.FC = () => {
                   <span className="inline-flex items-center gap-1">
                     <span
                       className={`h-1.5 w-1.5 rounded-full ${
-                        connected ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'
+                        connected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-pulse'
                       }`}
                     />
-                    {connected ? 'LIVE SYNC' : 'RECONNECTING'}
+                    {connected ? 'LIVE SYNC' : 'HTTP SYNC'}
                   </span>
                   <span>•</span>
                   <span>{onlineCount} online</span>

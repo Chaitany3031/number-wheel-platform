@@ -14,10 +14,11 @@ export const env = {
     .map((s) => s.trim())
     .filter(Boolean),
   dbDriver: (process.env.DB_DRIVER ?? 'sqlite') as 'sqlite' | 'postgres',
-  sqlitePath: path.resolve(
-    process.cwd(),
-    process.env.SQLITE_PATH ?? './data/game-platform.sqlite'
-  ),
+  sqlitePath: process.env.SQLITE_PATH
+    ? path.resolve(process.cwd(), process.env.SQLITE_PATH)
+    : process.env.VERCEL === '1'
+    ? '/tmp/game-platform.sqlite'
+    : path.resolve(process.cwd(), './data/game-platform.sqlite'),
   databaseUrl: process.env.DATABASE_URL ?? '',
   authProvider: (process.env.AUTH_PROVIDER ?? 'local') as 'local' | 'supabase',
   jwtSecret:
