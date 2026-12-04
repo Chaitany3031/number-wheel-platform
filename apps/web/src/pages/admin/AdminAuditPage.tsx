@@ -43,17 +43,34 @@ export const AdminAuditPage: React.FC = () => {
                 <th className="py-2 pr-3">Action</th>
                 <th className="py-2 pr-3">Admin</th>
                 <th className="py-2 pr-3">Target</th>
-                <th className="py-2 pr-3">Reason</th>
+                <th className="py-2 pr-3">Diff (Prev → New)</th>
+                <th className="py-2 pr-3">Reason / Req ID</th>
                 <th className="py-2 text-right">Timestamp</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {(logsQuery.data?.logs ?? []).map((l) => (
                 <tr key={l.id}>
-                  <td className="py-2 pr-3 font-bold text-amber-300">{l.action}</td>
+                  <td className="py-2 pr-3 font-bold text-amber-300">
+                    {l.action}
+                    {!l.success && <span className="ml-1 text-red-400">(FAILED)</span>}
+                  </td>
                   <td className="py-2 pr-3 text-white">{l.adminUsername}</td>
-                  <td className="py-2 pr-3 text-slate-300">{l.targetType}</td>
-                  <td className="py-2 pr-3 text-slate-300">{l.reason}</td>
+                  <td className="py-2 pr-3 text-slate-300">
+                    {l.targetType}
+                    {l.targetId ? ` (${l.targetId.slice(0, 8)})` : ''}
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-[10px] text-slate-300">
+                    {l.previousValue || l.newValue
+                      ? `${JSON.stringify(l.previousValue ?? {})} → ${JSON.stringify(l.newValue ?? {})}`
+                      : '—'}
+                  </td>
+                  <td className="py-2 pr-3 text-slate-300">
+                    <div>{l.reason}</div>
+                    {l.requestId && (
+                      <div className="font-mono text-[10px] text-slate-500">req:{l.requestId.slice(0, 8)}</div>
+                    )}
+                  </td>
                   <td className="py-2 text-right text-slate-400">
                     {new Date(l.createdAt).toLocaleString()}
                   </td>

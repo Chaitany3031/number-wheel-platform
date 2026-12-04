@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Megaphone, Plus, Trash2, Edit3 } from 'lucide-react';
 import type { AdPlacement, Advertisement } from '@wheel-platform/shared';
-import { apiFetch } from '../../services/api';
+import { apiFetch, formatActionableError } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
 
 const PLACEMENTS: Array<{ value: AdPlacement; label: string }> = [
@@ -63,8 +63,8 @@ export const AdminAdsPage: React.FC = () => {
       pushToast({ title: editingId ? 'Advertisement Updated' : 'Advertisement Created', variant: 'success' });
     } catch (err) {
       pushToast({
-        title: 'Save Failed',
-        message: err instanceof Error ? err.message : 'Error',
+        title: 'Unable to Save Advertisement',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }

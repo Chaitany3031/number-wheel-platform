@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { UserProfile, VirtualWallet } from '@wheel-platform/shared';
 import { env } from '../../config/env.js';
+import type { DbClient } from '../../db/dbClient.js';
 import {
   AppError,
   createPlayerUser,
@@ -13,6 +13,7 @@ import {
   isSessionActive,
   revokeAllUserSessions,
   revokeSessionByJti,
+  rotateSessionToken,
 } from '../../db/userRepo.js';
 import { getPlatformSettings } from '../../db/platformRepo.js';
 import { signJwt, verifyJwt, verifyPassword } from '../../utils/crypto.js';
@@ -32,29 +33,34 @@ export interface VerifiedSessionContext {
 export interface IAuthProvider {
   readonly name: string;
   register(
-    db: DatabaseSync,
+    db: DbClient,
     input: { username: string; displayName: string; email: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult>;
   login(
-    db: DatabaseSync,
+    db: DbClient,
     input: { identifier: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult>;
-  verifyToken(db: DatabaseSync, token: string): Promise<VerifiedSessionContext | null>;
-  logout(db: DatabaseSync, jti: string): Promise<void>;
-  revokeAllSessions(db: DatabaseSync, userId: string): Promise<number>;
+  verifyToken(db: DbClient, token: string): Promise<VerifiedSessionContext | null>;
+  refreshSession(
+    db: DbClient,
+    token: string,
+    meta: { ipAddress?: string; userAgent?: string }
+  ): Promise<AuthSessionResult>;
+  logout(db: DbClient, jti: string): Promise<void>;
+  revokeAllSessions(db: DbClient, userId: string): Promise<number>;
 }
 
 export class LocalJwtAuthProvider implements IAuthProvider {
   public readonly name = 'local';
 
   async register(
-    db: DatabaseSync,
+    db: DbClient,
     input: { username: string; displayName: string; email: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult> {
-    const settings = getPlatformSettings(db);
+    const settings = await getPlatformSettings(db);
     if (!settings.registrationEnabled) {
       throw new AppError(403, 'REGISTRATION_DISABLED', 'New registrations are currently paused by admin');
     }
@@ -62,10 +68,10 @@ export class LocalJwtAuthProvider implements IAuthProvider {
       throw new AppError(503, 'MAINTENANCE_MODE', 'Platform is currently in maintenance mode');
     }
 
-    const { user, wallet } = createPlayerUser(db, input);
+    const { user, wallet } = await createPlayerUser(db, input);
     const jti = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + env.sessionTtlHours * 3600 * 1000).toISOString();
-    createSession(db, {
+    await createSession(db, {
       userId: user.id,
       tokenJti: jti,
       ipAddress: meta.ipAddress,
@@ -78,12 +84,12 @@ export class LocalJwtAuthProvider implements IAuthProvider {
   }
 
   async login(
-    db: DatabaseSync,
+    db: DbClient,
     input: { identifier: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult> {
-    const settings = getPlatformSettings(db);
-    const record = getUserByIdentifier(db, input.identifier);
+    const settings = await getPlatformSettings(db);
+    const record = await getUserByIdentifier(db, input.identifier);
 
     if (!record || !record.passwordHash || !verifyPassword(input.password, record.passwordHash)) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid username/email or password');
@@ -106,7 +112,7 @@ export class LocalJwtAuthProvider implements IAuthProvider {
 
     const jti = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + env.sessionTtlHours * 3600 * 1000).toISOString();
-    createSession(db, {
+    await createSession(db, {
       userId: record.id,
       tokenJti: jti,
       ipAddress: meta.ipAddress,
@@ -116,34 +122,59 @@ export class LocalJwtAuthProvider implements IAuthProvider {
     });
 
     const { passwordHash: _ignored, ...safeUser } = record;
-    const wallet = getWalletByUserId(db, record.id)!;
+    const wallet = (await getWalletByUserId(db, record.id))!;
     const token = signJwt({ sub: record.id, jti, role: record.role });
     return { token, user: safeUser, wallet, expiresAt };
   }
 
-  async verifyToken(db: DatabaseSync, token: string): Promise<VerifiedSessionContext | null> {
+  async verifyToken(db: DbClient, token: string): Promise<VerifiedSessionContext | null> {
     const payload = verifyJwt(token);
     if (!payload) return null;
-    if (!isSessionActive(db, payload.jti)) return null;
-    const user = getUserById(db, payload.sub);
+    if (!(await isSessionActive(db, payload.jti))) return null;
+    const user = await getUserById(db, payload.sub);
     if (!user || user.status !== 'active') return null;
     const { passwordHash: _ignored, ...safeUser } = user;
     return { user: safeUser, jti: payload.jti };
   }
 
-  async logout(db: DatabaseSync, jti: string): Promise<void> {
-    revokeSessionByJti(db, jti);
+  async refreshSession(
+    db: DbClient,
+    token: string,
+    meta: { ipAddress?: string; userAgent?: string }
+  ): Promise<AuthSessionResult> {
+    const payload = verifyJwt(token);
+    if (!payload || !(await isSessionActive(db, payload.jti))) {
+      throw new AppError(401, 'SESSION_INVALID', 'Session expired or revoked');
+    }
+    const record = await getUserById(db, payload.sub);
+    if (!record || record.status !== 'active') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Account is inactive or suspended');
+    }
+    const newJti = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + env.sessionTtlHours * 3600 * 1000).toISOString();
+    await rotateSessionToken(db, {
+      oldJti: payload.jti,
+      newJti,
+      userId: record.id,
+      newExpiresAt: expiresAt,
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    });
+    const { passwordHash: _ignored, ...safeUser } = record;
+    const wallet = (await getWalletByUserId(db, record.id))!;
+    const nextToken = signJwt({ sub: record.id, jti: newJti, role: record.role });
+    return { token: nextToken, user: safeUser, wallet, expiresAt };
   }
 
-  async revokeAllSessions(db: DatabaseSync, userId: string): Promise<number> {
+  async logout(db: DbClient, jti: string): Promise<void> {
+    await revokeSessionByJti(db, jti);
+  }
+
+  async revokeAllSessions(db: DbClient, userId: string): Promise<number> {
     return revokeAllUserSessions(db, userId);
   }
 }
 
-/**
- * Supabase Auth Adapter — delegates identity verification to Supabase Auth when configured,
- * while enforcing local profile, role, and session revocation policies.
- */
 export class SupabaseAuthProvider implements IAuthProvider {
   public readonly name = 'supabase';
   private readonly fallback = new LocalJwtAuthProvider();
@@ -162,7 +193,7 @@ export class SupabaseAuthProvider implements IAuthProvider {
   }
 
   async register(
-    db: DatabaseSync,
+    db: DbClient,
     input: { username: string; displayName: string; email: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult> {
@@ -180,29 +211,34 @@ export class SupabaseAuthProvider implements IAuthProvider {
   }
 
   async login(
-    db: DatabaseSync,
+    db: DbClient,
     input: { identifier: string; password: string },
     meta: { ipAddress?: string; userAgent?: string }
   ): Promise<AuthSessionResult> {
     return this.fallback.login(db, input, meta);
   }
 
-  async verifyToken(db: DatabaseSync, token: string): Promise<VerifiedSessionContext | null> {
+  async verifyToken(db: DbClient, token: string): Promise<VerifiedSessionContext | null> {
     return this.fallback.verifyToken(db, token);
   }
 
-  async logout(db: DatabaseSync, jti: string): Promise<void> {
+  async refreshSession(
+    db: DbClient,
+    token: string,
+    meta: { ipAddress?: string; userAgent?: string }
+  ): Promise<AuthSessionResult> {
+    return this.fallback.refreshSession(db, token, meta);
+  }
+
+  async logout(db: DbClient, jti: string): Promise<void> {
     return this.fallback.logout(db, jti);
   }
 
-  async revokeAllSessions(db: DatabaseSync, userId: string): Promise<number> {
+  async revokeAllSessions(db: DbClient, userId: string): Promise<number> {
     return this.fallback.revokeAllSessions(db, userId);
   }
 }
 
-/**
- * Clerk Auth Adapter Placeholder — ready for future integration without rewriting core routes.
- */
 export class ClerkAuthProvider implements IAuthProvider {
   public readonly name = 'clerk';
 
@@ -218,6 +254,9 @@ export class ClerkAuthProvider implements IAuthProvider {
   }
   async verifyToken(): Promise<VerifiedSessionContext | null> {
     return null;
+  }
+  async refreshSession(): Promise<AuthSessionResult> {
+    return this.notConfigured();
   }
   async logout(): Promise<void> {
     return;

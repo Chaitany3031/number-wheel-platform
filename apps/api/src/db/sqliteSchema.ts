@@ -258,4 +258,88 @@ CREATE TABLE IF NOT EXISTS authentication_providers (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS game_rooms (
+  id TEXT PRIMARY KEY,
+  room_key TEXT NOT NULL UNIQUE,
+  room_name TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_presence (
+  user_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+  session_id TEXT,
+  online_status TEXT NOT NULL DEFAULT 'offline' CHECK (online_status IN ('online', 'stale', 'offline')),
+  connection_status TEXT NOT NULL DEFAULT 'disconnected' CHECK (connection_status IN ('connected', 'reconnecting', 'disconnected')),
+  current_room TEXT NOT NULL DEFAULT 'main_arena',
+  current_round_id TEXT REFERENCES game_rounds(id) ON DELETE SET NULL,
+  joined_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  disconnected_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_activity_events (
+  id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  user_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+  username TEXT,
+  round_id TEXT REFERENCES game_rounds(id) ON DELETE SET NULL,
+  message TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_events_created ON user_activity_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_notifications (
+  id TEXT PRIMARY KEY,
+  user_id TEXT REFERENCES profiles(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'warning', 'success', 'error')),
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS application_logs (
+  id TEXT PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  severity TEXT NOT NULL CHECK (severity IN ('info', 'warn', 'error', 'critical')),
+  environment TEXT NOT NULL DEFAULT 'development',
+  error_code TEXT NOT NULL,
+  message TEXT NOT NULL,
+  request_id TEXT,
+  user_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+  component TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  recovery_status TEXT NOT NULL DEFAULT 'logged',
+  stack_trace TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_logs_ts ON application_logs(timestamp DESC);
 `;
+
+export function applySqliteColumnMigrations(db: import('node:sqlite').DatabaseSync): void {
+  const ensureColumn = (table: string, col: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+    }
+  };
+
+  ensureColumn('profiles', 'can_participate', 'can_participate INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('profiles', 'participation_note', 'participation_note TEXT');
+  ensureColumn('profiles', 'admin_notes', 'admin_notes TEXT');
+  ensureColumn('profiles', 'last_active_at', 'last_active_at TEXT');
+  ensureColumn('profiles', 'must_change_password', 'must_change_password INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn('user_sessions', 'refresh_token_hash', 'refresh_token_hash TEXT');
+  ensureColumn('user_sessions', 'grace_until', 'grace_until TEXT');
+
+  ensureColumn('admin_audit_logs', 'previous_value_json', 'previous_value_json TEXT');
+  ensureColumn('admin_audit_logs', 'new_value_json', 'new_value_json TEXT');
+  ensureColumn('admin_audit_logs', 'request_id', 'request_id TEXT');
+  ensureColumn('admin_audit_logs', 'success', 'success INTEGER NOT NULL DEFAULT 1');
+}

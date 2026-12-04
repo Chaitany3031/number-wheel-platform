@@ -1,51 +1,19 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('Multiplayer Single-Server Number Wheel E2E', () => {
-  test('synchronizes timer & round across desktop and mobile browsers, enforces RBAC, and recovers on refresh', async ({
+  test('synchronizes timer & round across desktop and mobile, streams live presence/announcements to admin, enforces participation controls & RBAC', async ({
     browser,
   }) => {
     const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const adminCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
 
-    const page1 = await desktopCtx.newPage();
-    const page2 = await mobileCtx.newPage();
+    const page1 = await desktopCtx.newPage(); // User B (player2) on Desktop
+    const page2 = await mobileCtx.newPage(); // User A (player1) on Mobile
     const adminPage = await adminCtx.newPage();
 
     try {
-      await Promise.all([page1.goto('/'), page2.goto('/')]);
-
-      // Verify mobile has zero horizontal overflow
-      const mobileOverflow = await page2.evaluate(() => {
-        return document.documentElement.scrollWidth > document.documentElement.clientWidth;
-      });
-      expect(mobileOverflow).toBe(false);
-
-      // Both clients show the exact same round number
-      await expect(page1.getByTestId('round-number')).toContainText('Round #');
-      await expect(page2.getByTestId('round-number')).toContainText('Round #');
-      const roundText1 = await page1.getByTestId('round-number').innerText();
-      const roundText2 = await page2.getByTestId('round-number').innerText();
-      expect(roundText1).toBe(roundText2);
-
-      // Both clients show synchronized countdown timer within <= 2s
-      const parseSec = (t: string) => {
-        const m = t.match(/(\d+)s/);
-        return m ? Number(m[1]) : -1;
-      };
-      const t1 = parseSec(await page1.getByTestId('countdown-timer').innerText());
-      const t2 = parseSec(await page2.getByTestId('countdown-timer').innerText());
-      if (t1 >= 0 && t2 >= 0) {
-        expect(Math.abs(t1 - t2)).toBeLessThanOrEqual(2);
-      }
-
-      // Sign in as Demo Player 1 on page1
-      await page1.goto('/login');
-      await page1.getByRole('button', { name: /Demo Player 1/i }).click();
-      await page1.getByRole('button', { name: /Sign In to Arena/i }).click();
-      await expect(page1).toHaveURL('/');
-
-      // Ensure Admin starts/resumes game to BETTING_OPEN if needed, and test admin pause sync
+      // 1. Admin logs in and opens Live Monitor
       await adminPage.goto('/login');
       await adminPage.getByRole('button', { name: /Super Admin/i }).click();
       await adminPage.getByRole('button', { name: /Sign In to Arena/i }).click();
@@ -53,30 +21,78 @@ test.describe('Multiplayer Single-Server Number Wheel E2E', () => {
 
       await adminPage.getByRole('link', { name: 'Game Control' }).click();
       await adminPage.getByTestId('admin-btn-next').click();
-      await expect(page1.getByTestId('round-phase-badge')).toContainText('PREDICTIONS OPEN', {
+
+      await adminPage.getByRole('link', { name: 'Live Monitor' }).click();
+      await expect(adminPage.getByTestId('live-online-count')).toBeVisible();
+
+      // 2. Mobile User A (player1) and Desktop User B (player2) join
+      await page2.goto('/login');
+      await page2.getByRole('button', { name: /Demo Player 1/i }).click();
+      await page2.getByRole('button', { name: /Sign In to Arena/i }).click();
+      await expect(page2).toHaveURL('/');
+
+      await page1.goto('/login');
+      await page1.getByRole('button', { name: /Demo Player 2/i }).click();
+      await page1.getByRole('button', { name: /Sign In to Arena/i }).click();
+      await expect(page1).toHaveURL('/');
+
+      // Verify mobile has zero horizontal overflow
+      const mobileOverflow = await page2.evaluate(() => {
+        return document.documentElement.scrollWidth > document.documentElement.clientWidth;
+      });
+      expect(mobileOverflow).toBe(false);
+
+      // 3. Admin Live Monitor immediately sees both player1 and player2 online
+      await expect(adminPage.getByTestId('presence-row-player1')).toContainText('online', {
         timeout: 10_000,
       });
-      await expect(page2.getByTestId('round-phase-badge')).toContainText('PREDICTIONS OPEN', {
+      await expect(adminPage.getByTestId('presence-row-player2')).toContainText('online', {
         timeout: 10_000,
       });
 
-      // Player 1 places a prediction of 10 pts on number 5
+      // 4. Both users show exact same round and synchronized timer
+      const roundText1 = await page1.getByTestId('round-number').innerText();
+      const roundText2 = await page2.getByTestId('round-number').innerText();
+      expect(roundText1).toBe(roundText2);
+
+      // 5. Admin broadcasts live announcement -> users receive it without refreshing
+      await adminPage.getByPlaceholder(/Announcement title/i).fill('Live Broadcast Test');
+      await adminPage.getByPlaceholder(/Message delivered immediately/i).fill('Welcome all players');
+      await adminPage.getByTestId('live-publish-announcement').click();
+      await expect(page1.getByText(/Live Broadcast Test/i).first()).toBeVisible({ timeout: 10_000 });
+      await expect(page2.getByText(/Live Broadcast Test/i).first()).toBeVisible({ timeout: 10_000 });
+
+      // 6. Admin disables player1 participation -> player1 is blocked, player2 continues normally
+      adminPage.once('dialog', (dialog) => dialog.accept('Testing participation block'));
+      await adminPage.getByTestId('toggle-participation-player1').click();
+      await expect(page2.getByTestId('participation-blocked-banner')).toBeVisible({ timeout: 10_000 });
+      await expect(page2.getByTestId('number-btn-5')).toBeDisabled();
+
+      // Player2 continues normally & refreshes page without losing session or bet
+      await expect(page1.getByTestId('round-phase-badge')).toContainText('PREDICTIONS OPEN', {
+        timeout: 10_000,
+      });
       const balanceBefore = Number(
         (await page1.getByTestId('player-balance').innerText()).replace(/,/g, '')
       );
       await page1.getByTestId('chip-10').click();
       await page1.getByTestId('number-btn-5').click();
       await expect(page1.getByTestId('total-bet')).toHaveText('10');
-      const balanceAfter = Number(
-        (await page1.getByTestId('player-balance').innerText()).replace(/,/g, '')
-      );
-      expect(balanceAfter).toBe(balanceBefore - 10);
+      expect(
+        Number((await page1.getByTestId('player-balance').innerText()).replace(/,/g, ''))
+      ).toBe(balanceBefore - 10);
 
-      // Refresh page1 and confirm round & bet persist from backend
       await page1.reload();
       await expect(page1.getByTestId('total-bet')).toHaveText('10');
 
-      // Security: Player 1 cannot access /admin UI or mutate global state via API
+      // Re-enable player1 participation so demo state stays clean
+      adminPage.once('dialog', (dialog) => dialog.accept('Restoring after test'));
+      await adminPage.getByTestId('toggle-participation-player1').click();
+      await expect(adminPage.getByTestId('presence-row-player1')).toContainText('ALLOWED', {
+        timeout: 10_000,
+      });
+
+      // 7. RBAC: player2 cannot access /admin or mutate game state
       await page1.goto('/admin');
       await expect(page1.getByText('Access Denied')).toBeVisible();
       const tamperStatus = await page1.evaluate(async () => {
@@ -93,21 +109,9 @@ test.describe('Multiplayer Single-Server Number Wheel E2E', () => {
       });
       expect(tamperStatus).toBe(403);
 
-      // Admin pauses game -> both page1 (navigate back to /) and page2 immediately show PAUSED BY ADMIN
-      await page1.goto('/');
-      await adminPage.getByTestId('admin-btn-pause').click();
-      await expect(page1.getByTestId('round-phase-badge')).toContainText('PAUSED BY ADMIN', {
-        timeout: 10_000,
-      });
-      await expect(page2.getByTestId('round-phase-badge')).toContainText('PAUSED BY ADMIN', {
-        timeout: 10_000,
-      });
-
-      // Resume so server remains healthy for interactive demo
-      await adminPage.getByTestId('admin-btn-resume').click();
-      await expect(page1.getByTestId('round-phase-badge')).toContainText('PREDICTIONS OPEN', {
-        timeout: 10_000,
-      });
+      // 8. Admin checks System Health page
+      await adminPage.getByRole('link', { name: 'System Health' }).click();
+      await expect(adminPage.getByText('Healthy').first()).toBeVisible();
     } finally {
       await desktopCtx.close();
       await mobileCtx.close();

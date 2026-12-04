@@ -17,6 +17,11 @@ export const loginSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
+export const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+  newPassword: z.string().min(10, 'New password must be at least 10 characters').max(128),
+});
+
 export const submitPredictionSchema = z.object({
   roundId: z.string().uuid(),
   selectedNumber: z.number().int().min(0).max(9),
@@ -147,4 +152,23 @@ export const supportTicketSchema = z.object({
 export const supportTicketReplySchema = z.object({
   status: z.enum(['OPEN', 'IN_PROGRESS', 'RESOLVED']),
   adminReply: z.string().trim().max(1000).optional(),
+});
+
+export const participationUpdateSchema = z.object({
+  canParticipate: z.boolean(),
+  reason: z.string().trim().min(3).max(240),
+});
+
+export const adminNotesUpdateSchema = z.object({
+  adminNotes: z.string().trim().max(2000),
+  reason: z.string().trim().min(3).max(240).default('Updated internal admin notes'),
+});
+
+export const clientErrorLogSchema = z.object({
+  severity: z.enum(['info', 'warn', 'error', 'critical']).default('error'),
+  errorCode: z.string().trim().min(1).max(80),
+  message: z.string().trim().min(1).max(1000),
+  component: z.string().trim().min(1).max(120),
+  operation: z.string().trim().min(1).max(120),
+  recoveryStatus: z.string().trim().max(120).default('unrecovered'),
 });

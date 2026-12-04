@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import type {
   GameConfig,
   GameResultRecord,
@@ -9,7 +8,12 @@ import type {
   RoundPhase,
 } from '@wheel-platform/shared';
 import { env } from '../config/env.js';
-import { withTransaction } from './database.js';
+import {
+  parseJsonField,
+  toIsoString,
+  toNullableIsoString,
+  type DbClient,
+} from './dbClient.js';
 import { AppError, getWalletByUserId } from './userRepo.js';
 
 export interface InternalGameRound extends PublicGameRound {
@@ -19,13 +23,18 @@ export interface InternalGameRound extends PublicGameRound {
   manualOverrideBy: string | null;
 }
 
-export function getGameConfig(db: DatabaseSync): GameConfig {
-  const row = db.prepare('SELECT * FROM game_configurations LIMIT 1').get() as Record<string, unknown>;
+export async function getGameConfig(db: DbClient): Promise<GameConfig> {
+  const row = (await db.get<Record<string, unknown>>('SELECT * FROM game_configurations LIMIT 1'))!;
+  const numsRaw = row.available_numbers ?? row.available_numbers_json;
+  const availableNumbers = Array.isArray(numsRaw)
+    ? numsRaw.map(Number)
+    : parseJsonField<number[]>(numsRaw, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
   return {
     id: String(row.id),
     gameKey: String(row.game_key),
     gameTitle: String(row.game_title),
-    availableNumbers: JSON.parse(String(row.available_numbers_json)) as number[],
+    availableNumbers,
     roundDurationSec: Number(row.round_duration_sec),
     bettingDurationSec: Number(row.betting_duration_sec),
     bettingCloseBufferSec: Number(row.betting_close_buffer_sec),
@@ -51,8 +60,8 @@ export function getGameConfig(db: DatabaseSync): GameConfig {
   };
 }
 
-export function updateGameConfig(
-  db: DatabaseSync,
+export async function updateGameConfig(
+  db: DbClient,
   adminId: string,
   patch: Partial<{
     gameTitle: string;
@@ -80,9 +89,9 @@ export function updateGameConfig(
     maxWalletCap: number;
   }>,
   ipAddress?: string
-): GameConfig {
-  return withTransaction(db, () => {
-    const current = getGameConfig(db);
+): Promise<GameConfig> {
+  return db.withTransaction(async () => {
+    const current = await getGameConfig(db);
     if (patch.resultMode === 'MANUAL_DEMO' && !env.demoSandboxMode) {
       throw new AppError(
         403,
@@ -101,82 +110,158 @@ export function updateGameConfig(
       throw new AppError(400, 'INVALID_DEFAULT', 'Default points must fall between min and max points');
     }
 
+    const nextNums = patch.availableNumbers ?? current.availableNumbers;
     const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE game_configurations SET
-        game_title = ?,
-        available_numbers_json = ?,
-        round_duration_sec = ?,
-        betting_duration_sec = ?,
-        betting_close_buffer_sec = ?,
-        spin_duration_sec = ?,
-        result_duration_sec = ?,
-        waiting_duration_sec = ?,
-        min_points = ?,
-        max_points = ?,
-        default_points = ?,
-        max_selections_per_round = ?,
-        allow_multiple_numbers = ?,
-        allow_edit_before_close = ?,
-        auto_next_round = ?,
-        payout_multiplier = ?,
-        result_mode = ?,
-        engine_state = ?,
-        initial_demo_points = ?,
-        registration_bonus_points = ?,
-        daily_allowance_points = ?,
-        promotional_bonus_points = ?,
-        max_wallet_cap = ?,
-        updated_at = ?
-      WHERE id = ?
-    `).run(
-      patch.gameTitle ?? current.gameTitle,
-      JSON.stringify(patch.availableNumbers ?? current.availableNumbers),
-      patch.roundDurationSec ?? current.roundDurationSec,
-      patch.bettingDurationSec ?? current.bettingDurationSec,
-      patch.bettingCloseBufferSec ?? current.bettingCloseBufferSec,
-      patch.spinDurationSec ?? current.spinDurationSec,
-      patch.resultDurationSec ?? current.resultDurationSec,
-      patch.waitingDurationSec ?? current.waitingDurationSec,
-      nextMin,
-      nextMax,
-      nextDefault,
-      patch.maxSelectionsPerRound ?? current.maxSelectionsPerRound,
-      (patch.allowMultipleNumbers ?? current.allowMultipleNumbers) ? 1 : 0,
-      (patch.allowEditBeforeClose ?? current.allowEditBeforeClose) ? 1 : 0,
-      (patch.autoNextRound ?? current.autoNextRound) ? 1 : 0,
-      patch.payoutMultiplier ?? current.payoutMultiplier,
-      patch.resultMode ?? current.resultMode,
-      patch.engineState ?? current.engineState,
-      patch.initialDemoPoints ?? current.initialDemoPoints,
-      patch.registrationBonusPoints ?? current.registrationBonusPoints,
-      patch.dailyAllowancePoints ?? current.dailyAllowancePoints,
-      patch.promotionalBonusPoints ?? current.promotionalBonusPoints,
-      patch.maxWalletCap ?? current.maxWalletCap,
-      now,
-      current.id
-    );
 
-    db.prepare(`
+    if (db.driver === 'postgres') {
+      await db.run(
+        `
+        UPDATE game_configurations SET
+          game_title = ?,
+          available_numbers = ?,
+          available_numbers_json = ?,
+          round_duration_sec = ?,
+          betting_duration_sec = ?,
+          betting_close_buffer_sec = ?,
+          spin_duration_sec = ?,
+          result_duration_sec = ?,
+          waiting_duration_sec = ?,
+          min_points = ?,
+          max_points = ?,
+          default_points = ?,
+          max_selections_per_round = ?,
+          allow_multiple_numbers = ?,
+          allow_edit_before_close = ?,
+          auto_next_round = ?,
+          payout_multiplier = ?,
+          result_mode = ?,
+          engine_state = ?,
+          initial_demo_points = ?,
+          registration_bonus_points = ?,
+          daily_allowance_points = ?,
+          promotional_bonus_points = ?,
+          max_wallet_cap = ?,
+          updated_at = ?
+        WHERE id = ?
+      `,
+        [
+          patch.gameTitle ?? current.gameTitle,
+          nextNums as unknown as string,
+          JSON.stringify(nextNums),
+          patch.roundDurationSec ?? current.roundDurationSec,
+          patch.bettingDurationSec ?? current.bettingDurationSec,
+          patch.bettingCloseBufferSec ?? current.bettingCloseBufferSec,
+          patch.spinDurationSec ?? current.spinDurationSec,
+          patch.resultDurationSec ?? current.resultDurationSec,
+          patch.waitingDurationSec ?? current.waitingDurationSec,
+          nextMin,
+          nextMax,
+          nextDefault,
+          patch.maxSelectionsPerRound ?? current.maxSelectionsPerRound,
+          patch.allowMultipleNumbers ?? current.allowMultipleNumbers,
+          patch.allowEditBeforeClose ?? current.allowEditBeforeClose,
+          patch.autoNextRound ?? current.autoNextRound,
+          patch.payoutMultiplier ?? current.payoutMultiplier,
+          patch.resultMode ?? current.resultMode,
+          patch.engineState ?? current.engineState,
+          patch.initialDemoPoints ?? current.initialDemoPoints,
+          patch.registrationBonusPoints ?? current.registrationBonusPoints,
+          patch.dailyAllowancePoints ?? current.dailyAllowancePoints,
+          patch.promotionalBonusPoints ?? current.promotionalBonusPoints,
+          patch.maxWalletCap ?? current.maxWalletCap,
+          now,
+          current.id,
+        ]
+      );
+    } else {
+      await db.run(
+        `
+        UPDATE game_configurations SET
+          game_title = ?,
+          available_numbers_json = ?,
+          round_duration_sec = ?,
+          betting_duration_sec = ?,
+          betting_close_buffer_sec = ?,
+          spin_duration_sec = ?,
+          result_duration_sec = ?,
+          waiting_duration_sec = ?,
+          min_points = ?,
+          max_points = ?,
+          default_points = ?,
+          max_selections_per_round = ?,
+          allow_multiple_numbers = ?,
+          allow_edit_before_close = ?,
+          auto_next_round = ?,
+          payout_multiplier = ?,
+          result_mode = ?,
+          engine_state = ?,
+          initial_demo_points = ?,
+          registration_bonus_points = ?,
+          daily_allowance_points = ?,
+          promotional_bonus_points = ?,
+          max_wallet_cap = ?,
+          updated_at = ?
+        WHERE id = ?
+      `,
+        [
+          patch.gameTitle ?? current.gameTitle,
+          JSON.stringify(nextNums),
+          patch.roundDurationSec ?? current.roundDurationSec,
+          patch.bettingDurationSec ?? current.bettingDurationSec,
+          patch.bettingCloseBufferSec ?? current.bettingCloseBufferSec,
+          patch.spinDurationSec ?? current.spinDurationSec,
+          patch.resultDurationSec ?? current.resultDurationSec,
+          patch.waitingDurationSec ?? current.waitingDurationSec,
+          nextMin,
+          nextMax,
+          nextDefault,
+          patch.maxSelectionsPerRound ?? current.maxSelectionsPerRound,
+          patch.allowMultipleNumbers ?? current.allowMultipleNumbers,
+          patch.allowEditBeforeClose ?? current.allowEditBeforeClose,
+          patch.autoNextRound ?? current.autoNextRound,
+          patch.payoutMultiplier ?? current.payoutMultiplier,
+          patch.resultMode ?? current.resultMode,
+          patch.engineState ?? current.engineState,
+          patch.initialDemoPoints ?? current.initialDemoPoints,
+          patch.registrationBonusPoints ?? current.registrationBonusPoints,
+          patch.dailyAllowancePoints ?? current.dailyAllowancePoints,
+          patch.promotionalBonusPoints ?? current.promotionalBonusPoints,
+          patch.maxWalletCap ?? current.maxWalletCap,
+          now,
+          current.id,
+        ]
+      );
+    }
+
+    await db.run(
+      `
       INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
       VALUES (?, ?, 'GAME_CONFIG_UPDATED', 'game_configuration', ?, 'Updated game rules/timer configuration', ?, ?, ?)
-    `).run(crypto.randomUUID(), adminId, current.id, JSON.stringify(patch), ipAddress ?? null, now);
+    `,
+      [crypto.randomUUID(), adminId, current.id, JSON.stringify(patch), ipAddress ?? null, now]
+    );
 
     return getGameConfig(db);
   });
 }
 
-function mapRound(row: Record<string, unknown>, resultRow?: { winning_number: number; reveal_seed: string }): InternalGameRound {
+function mapRound(
+  row: Record<string, unknown>,
+  resultRow?: { winning_number: number; reveal_seed: string }
+): InternalGameRound {
   return {
     id: String(row.id),
     roundNumber: Number(row.round_number),
     status: row.status as RoundPhase,
-    phaseStartedAt: String(row.phase_started_at),
-    phaseEndsAt: row.phase_ends_at ? String(row.phase_ends_at) : null,
-    pausedRemainingMs: row.paused_remaining_ms !== null && row.paused_remaining_ms !== undefined ? Number(row.paused_remaining_ms) : null,
+    phaseStartedAt: toIsoString(row.phase_started_at),
+    phaseEndsAt: toNullableIsoString(row.phase_ends_at),
+    pausedRemainingMs:
+      row.paused_remaining_ms !== null && row.paused_remaining_ms !== undefined
+        ? Number(row.paused_remaining_ms)
+        : null,
     pausedFromStatus: row.paused_from_status ? (row.paused_from_status as RoundPhase) : null,
     commitHash: String(row.commit_hash),
-    secretSeed: String(row.secret_seed),
+    secretSeed: String(row.secret_seed ?? row.secret_seed_encrypted),
     algorithmVersion: String(row.algorithm_version),
     resultMode: row.result_mode as ResultMode,
     isManualDemo: Boolean(row.is_manual_demo),
@@ -187,8 +272,8 @@ function mapRound(row: Record<string, unknown>, resultRow?: { winning_number: nu
     manualOverrideBy: row.manual_override_by ? String(row.manual_override_by) : null,
     totalPredictionsCount: Number(row.total_predictions_count),
     totalPointsStaked: Number(row.total_points_staked),
-    winningNumber: resultRow ? resultRow.winning_number : null,
-    revealSeed: resultRow ? resultRow.reveal_seed : null,
+    winningNumber: resultRow ? Number(resultRow.winning_number) : null,
+    revealSeed: resultRow ? String(resultRow.reveal_seed) : null,
   };
 }
 
@@ -213,23 +298,25 @@ export function toPublicRound(round: InternalGameRound): PublicGameRound {
   };
 }
 
-export function getActiveOrLatestRound(db: DatabaseSync): InternalGameRound | null {
-  const row = db
-    .prepare(`SELECT * FROM game_rounds ORDER BY round_number DESC LIMIT 1`)
-    .get() as Record<string, unknown> | undefined;
+export async function getActiveOrLatestRound(db: DbClient): Promise<InternalGameRound | null> {
+  const row = await db.get<Record<string, unknown>>(
+    `SELECT * FROM game_rounds ORDER BY round_number DESC LIMIT 1`
+  );
   if (!row) return null;
 
-  const resultRow = db
-    .prepare('SELECT winning_number, reveal_seed FROM game_results WHERE round_id = ?')
-    .get(String(row.id)) as { winning_number: number; reveal_seed: string } | undefined;
+  const resultRow = await db.get<{ winning_number: number; reveal_seed: string }>(
+    'SELECT winning_number, reveal_seed FROM game_results WHERE round_id = ?',
+    [String(row.id)]
+  );
 
   return mapRound(row, resultRow);
 }
 
-export function getRecentResults(db: DatabaseSync, limit = 20): GameResultRecord[] {
-  const rows = db
-    .prepare('SELECT * FROM game_results ORDER BY round_number DESC LIMIT ?')
-    .all(limit) as Array<Record<string, unknown>>;
+export async function getRecentResults(db: DbClient, limit = 20): Promise<GameResultRecord[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    'SELECT * FROM game_results ORDER BY round_number DESC LIMIT ?',
+    [limit]
+  );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -244,12 +331,12 @@ export function getRecentResults(db: DatabaseSync, limit = 20): GameResultRecord
     totalStaked: Number(r.total_staked),
     totalPayout: Number(r.total_payout),
     winnersCount: Number(r.winners_count),
-    generatedAt: String(r.generated_at),
+    generatedAt: toIsoString(r.generated_at),
   }));
 }
 
-export function createNewRound(
-  db: DatabaseSync,
+export async function createNewRound(
+  db: DbClient,
   input: {
     id: string;
     status: RoundPhase;
@@ -258,41 +345,46 @@ export function createNewRound(
     secretSeed: string;
     resultMode: ResultMode;
   }
-): InternalGameRound {
-  return withTransaction(db, () => {
-    const last = db.prepare('SELECT MAX(round_number) AS max_num FROM game_rounds').get() as {
-      max_num: number | null;
-    };
-    const nextNum = (last.max_num ?? 0) + 1;
+): Promise<InternalGameRound> {
+  return db.withTransaction(async () => {
+    const last = await db.get<{ max_num: number | null }>(
+      'SELECT MAX(round_number) AS max_num FROM game_rounds'
+    );
+    const nextNum = Number(last?.max_num ?? 0) + 1;
     const now = new Date().toISOString();
 
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO game_rounds (
         id, round_number, status, phase_started_at, phase_ends_at,
         commit_hash, secret_seed, algorithm_version, result_mode, is_manual_demo,
         total_predictions_count, total_points_staked, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'HMAC-SHA256-UNBIASED-V1', ?, ?, 0, 0, ?, ?)
-    `).run(
-      input.id,
-      nextNum,
-      input.status,
-      now,
-      input.phaseEndsAt,
-      input.commitHash,
-      input.secretSeed,
-      input.resultMode,
-      input.resultMode === 'MANUAL_DEMO' ? 1 : 0,
-      now,
-      now
+    `,
+      [
+        input.id,
+        nextNum,
+        input.status,
+        now,
+        input.phaseEndsAt,
+        input.commitHash,
+        input.secretSeed,
+        input.resultMode,
+        input.resultMode === 'MANUAL_DEMO',
+        now,
+        now,
+      ]
     );
 
-    const row = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(input.id) as Record<string, unknown>;
+    const row = (await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      input.id,
+    ]))!;
     return mapRound(row);
   });
 }
 
-export function updateRoundPhase(
-  db: DatabaseSync,
+export async function updateRoundPhase(
+  db: DbClient,
   roundId: string,
   fields: {
     status: RoundPhase;
@@ -301,9 +393,10 @@ export function updateRoundPhase(
     pausedRemainingMs?: number | null;
     pausedFromStatus?: RoundPhase | null;
   }
-): InternalGameRound {
+): Promise<InternalGameRound> {
   const now = new Date().toISOString();
-  db.prepare(`
+  await db.run(
+    `
     UPDATE game_rounds SET
       status = ?,
       phase_started_at = COALESCE(?, phase_started_at),
@@ -312,71 +405,92 @@ export function updateRoundPhase(
       paused_from_status = ?,
       updated_at = ?
     WHERE id = ?
-  `).run(
-    fields.status,
-    fields.phaseStartedAt ?? null,
-    fields.phaseEndsAt ?? null,
-    fields.pausedRemainingMs ?? null,
-    fields.pausedFromStatus ?? null,
-    now,
-    roundId
+  `,
+    [
+      fields.status,
+      fields.phaseStartedAt ?? null,
+      fields.phaseEndsAt ?? null,
+      fields.pausedRemainingMs ?? null,
+      fields.pausedFromStatus ?? null,
+      now,
+      roundId,
+    ]
   );
 
-  const row = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(roundId) as Record<string, unknown>;
-  const resultRow = db
-    .prepare('SELECT winning_number, reveal_seed FROM game_results WHERE round_id = ?')
-    .get(roundId) as { winning_number: number; reveal_seed: string } | undefined;
+  const row = (await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+    roundId,
+  ]))!;
+  const resultRow = await db.get<{ winning_number: number; reveal_seed: string }>(
+    'SELECT winning_number, reveal_seed FROM game_results WHERE round_id = ?',
+    [roundId]
+  );
   return mapRound(row, resultRow);
 }
 
-export function setManualOverrideOnRound(
-  db: DatabaseSync,
+export async function setManualOverrideOnRound(
+  db: DbClient,
   input: { roundId: string; adminId: string; winningNumber: number; reason: string; ipAddress?: string }
-): InternalGameRound {
+): Promise<InternalGameRound> {
   if (!env.demoSandboxMode) {
-    throw new AppError(403, 'DEMO_SANDBOX_REQUIRED', 'Manual overrides require DEMO_SANDBOX_MODE=true');
+    throw new AppError(
+      403,
+      'DEMO_SANDBOX_REQUIRED',
+      'Manual overrides require DEMO_SANDBOX_MODE=true'
+    );
   }
-  return withTransaction(db, () => {
-    const row = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(input.roundId) as
-      | Record<string, unknown>
-      | undefined;
+  return db.withTransaction(async () => {
+    const row = await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      input.roundId,
+    ]);
     if (!row) throw new AppError(404, 'ROUND_NOT_FOUND', 'Round not found');
     const status = String(row.status);
     if (status === 'SPINNING' || status === 'RESULT_DECLARED' || status === 'ROUND_COMPLETED') {
-      throw new AppError(409, 'TOO_LATE_TO_OVERRIDE', 'Manual override must be set before wheel spin begins');
+      throw new AppError(
+        409,
+        'TOO_LATE_TO_OVERRIDE',
+        'Manual override must be set before wheel spin begins'
+      );
     }
 
     const now = new Date().toISOString();
-    db.prepare(`
+    await db.run(
+      `
       UPDATE game_rounds
       SET result_mode = 'MANUAL_DEMO',
-          is_manual_demo = 1,
+          is_manual_demo = TRUE,
           manual_override_number = ?,
           manual_override_by = ?,
           updated_at = ?
       WHERE id = ?
-    `).run(input.winningNumber, input.adminId, now, input.roundId);
-
-    db.prepare(`
-      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-      VALUES (?, ?, 'MANUAL_DEMO_RESULT_SET', 'game_round', ?, ?, ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
-      input.adminId,
-      input.roundId,
-      input.reason,
-      JSON.stringify({ roundNumber: row.round_number, winningNumber: input.winningNumber }),
-      input.ipAddress ?? null,
-      now
+    `,
+      [input.winningNumber, input.adminId, now, input.roundId]
     );
 
-    const updated = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(input.roundId) as Record<string, unknown>;
+    await db.run(
+      `
+      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
+      VALUES (?, ?, 'MANUAL_DEMO_RESULT_SET', 'game_round', ?, ?, ?, ?, ?)
+    `,
+      [
+        crypto.randomUUID(),
+        input.adminId,
+        input.roundId,
+        input.reason,
+        JSON.stringify({ roundNumber: Number(row.round_number), winningNumber: input.winningNumber }),
+        input.ipAddress ?? null,
+        now,
+      ]
+    );
+
+    const updated = (await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      input.roundId,
+    ]))!;
     return mapRound(updated);
   });
 }
 
-export function submitPredictionAtomic(
-  db: DatabaseSync,
+export async function submitPredictionAtomic(
+  db: DbClient,
   input: {
     userId: string;
     roundId: string;
@@ -384,35 +498,60 @@ export function submitPredictionAtomic(
     pointsStaked: number;
     idempotencyKey: string;
   }
-): {
+): Promise<{
   prediction: PlayerPrediction;
-  wallet: NonNullable<ReturnType<typeof getWalletByUserId>>;
+  wallet: NonNullable<Awaited<ReturnType<typeof getWalletByUserId>>>;
   roundTotals: { totalPredictionsCount: number; totalPointsStaked: number };
   duplicate: boolean;
-} {
-  return withTransaction(db, () => {
-    // Idempotency check
-    const existingIdem = db
-      .prepare('SELECT * FROM player_predictions WHERE idempotency_key = ?')
-      .get(input.idempotencyKey) as Record<string, unknown> | undefined;
+}> {
+  return db.withTransaction(async () => {
+    const existingIdem = await db.get<Record<string, unknown>>(
+      'SELECT * FROM player_predictions WHERE idempotency_key = ?',
+      [input.idempotencyKey]
+    );
     if (existingIdem) {
-      const round = db
-        .prepare('SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?')
-        .get(input.roundId) as { total_predictions_count: number; total_points_staked: number };
+      const round = (await db.get<{ total_predictions_count: number; total_points_staked: number }>(
+        'SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?',
+        [input.roundId]
+      ))!;
       return {
         prediction: mapPrediction(existingIdem),
-        wallet: getWalletByUserId(db, input.userId)!,
+        wallet: (await getWalletByUserId(db, input.userId))!,
         roundTotals: {
-          totalPredictionsCount: round.total_predictions_count,
-          totalPointsStaked: round.total_points_staked,
+          totalPredictionsCount: Number(round.total_predictions_count),
+          totalPointsStaked: Number(round.total_points_staked),
         },
         duplicate: true,
       };
     }
 
-    const cfg = getGameConfig(db);
+    const profile = await db.get<{
+      status: string;
+      can_participate: boolean | number;
+      participation_note: string | null;
+    }>('SELECT status, can_participate, participation_note FROM profiles WHERE id = ?', [
+      input.userId,
+    ]);
+    if (!profile || profile.status !== 'active') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account is suspended and cannot participate');
+    }
+    if (!Boolean(profile.can_participate)) {
+      throw new AppError(
+        403,
+        'PARTICIPATION_DISABLED',
+        profile.participation_note
+          ? `Game participation disabled by admin: ${profile.participation_note}`
+          : 'Your game participation has been disabled by an administrator'
+      );
+    }
+
+    const cfg = await getGameConfig(db);
     if (!cfg.availableNumbers.includes(input.selectedNumber)) {
-      throw new AppError(400, 'NUMBER_DISABLED', `Number ${input.selectedNumber} is not enabled in this round`);
+      throw new AppError(
+        400,
+        'NUMBER_DISABLED',
+        `Number ${input.selectedNumber} is not enabled in this round`
+      );
     }
     if (input.pointsStaked < cfg.minPoints || input.pointsStaked > cfg.maxPoints) {
       throw new AppError(
@@ -422,29 +561,34 @@ export function submitPredictionAtomic(
       );
     }
 
-    const round = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(input.roundId) as
-      | Record<string, unknown>
-      | undefined;
+    const round = await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      input.roundId,
+    ]);
     if (!round) throw new AppError(404, 'ROUND_NOT_FOUND', 'Round not found');
     if (round.status !== 'BETTING_OPEN') {
       throw new AppError(409, 'BETTING_CLOSED', 'Predictions are closed for this round');
     }
-    if (round.phase_ends_at && new Date(String(round.phase_ends_at)).getTime() <= Date.now()) {
+    if (round.phase_ends_at && new Date(toIsoString(round.phase_ends_at)).getTime() <= Date.now()) {
       throw new AppError(409, 'BETTING_EXPIRED', 'Prediction window has expired');
     }
 
-    const wallet = db
-      .prepare('SELECT balance FROM virtual_point_wallets WHERE user_id = ?')
-      .get(input.userId) as { balance: number } | undefined;
+    const lockSuffix = db.driver === 'postgres' ? ' FOR UPDATE' : '';
+    const wallet = await db.get<{ balance: number }>(
+      `SELECT balance FROM virtual_point_wallets WHERE user_id = ?${lockSuffix}`,
+      [input.userId]
+    );
     if (!wallet) throw new AppError(404, 'WALLET_NOT_FOUND', 'Wallet not found');
+    const curBalance = Number(wallet.balance);
 
-    const existingForNumber = db
-      .prepare("SELECT * FROM player_predictions WHERE round_id = ? AND user_id = ? AND selected_number = ? AND status = 'PENDING'")
-      .get(input.roundId, input.userId, input.selectedNumber) as Record<string, unknown> | undefined;
+    const existingForNumber = await db.get<Record<string, unknown>>(
+      "SELECT * FROM player_predictions WHERE round_id = ? AND user_id = ? AND selected_number = ? AND status = 'PENDING'",
+      [input.roundId, input.userId, input.selectedNumber]
+    );
 
-    const activeSelections = db
-      .prepare("SELECT COUNT(*) as cnt FROM player_predictions WHERE round_id = ? AND user_id = ? AND status = 'PENDING'")
-      .get(input.roundId, input.userId) as { cnt: number };
+    const activeSelections = (await db.get<{ cnt: number }>(
+      "SELECT COUNT(*) as cnt FROM player_predictions WHERE round_id = ? AND user_id = ? AND status = 'PENDING'",
+      [input.roundId, input.userId]
+    ))!;
 
     const now = new Date().toISOString();
 
@@ -457,7 +601,7 @@ export function submitPredictionAtomic(
       if (delta === 0) {
         return {
           prediction: mapPrediction(existingForNumber),
-          wallet: getWalletByUserId(db, input.userId)!,
+          wallet: (await getWalletByUserId(db, input.userId))!,
           roundTotals: {
             totalPredictionsCount: Number(round.total_predictions_count),
             totalPointsStaked: Number(round.total_points_staked),
@@ -465,220 +609,278 @@ export function submitPredictionAtomic(
           duplicate: false,
         };
       }
-      if (delta > wallet.balance) {
+      if (delta > curBalance) {
         throw new AppError(400, 'INSUFFICIENT_POINTS', 'Insufficient virtual demo points');
       }
-      const balanceAfter = wallet.balance - delta;
-      db.prepare(`
+      const balanceAfter = curBalance - delta;
+      await db.run(
+        `
         UPDATE virtual_point_wallets
         SET balance = ?, total_staked = total_staked + ?, updated_at = ?
         WHERE user_id = ?
-      `).run(balanceAfter, delta, now, input.userId);
+      `,
+        [balanceAfter, delta, now, input.userId]
+      );
 
-      db.prepare(`
+      await db.run(
+        `
         INSERT INTO virtual_point_transactions (
           id, user_id, tx_type, amount, balance_before, balance_after, reason, reference_id, idempotency_key, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        crypto.randomUUID(),
-        input.userId,
-        delta > 0 ? 'PREDICTION_STAKE' : 'PREDICTION_REFUND',
-        -delta,
-        wallet.balance,
-        balanceAfter,
-        `Updated prediction on #${input.selectedNumber} (Round #${round.round_number})`,
-        String(existingForNumber.id),
-        input.idempotencyKey,
-        now
+      `,
+        [
+          crypto.randomUUID(),
+          input.userId,
+          delta > 0 ? 'PREDICTION_STAKE' : 'PREDICTION_REFUND',
+          -delta,
+          curBalance,
+          balanceAfter,
+          `Updated prediction on #${input.selectedNumber} (Round #${round.round_number})`,
+          String(existingForNumber.id),
+          input.idempotencyKey,
+          now,
+        ]
       );
 
-      db.prepare('UPDATE player_predictions SET points_staked = ?, updated_at = ? WHERE id = ?').run(
+      await db.run('UPDATE player_predictions SET points_staked = ?, updated_at = ? WHERE id = ?', [
         input.pointsStaked,
         now,
-        String(existingForNumber.id)
-      );
-      db.prepare('UPDATE game_rounds SET total_points_staked = total_points_staked + ?, updated_at = ? WHERE id = ?').run(
-        delta,
-        now,
-        input.roundId
+        String(existingForNumber.id),
+      ]);
+      await db.run(
+        'UPDATE game_rounds SET total_points_staked = total_points_staked + ?, updated_at = ? WHERE id = ?',
+        [delta, now, input.roundId]
       );
 
-      const updatedPred = db
-        .prepare('SELECT * FROM player_predictions WHERE id = ?')
-        .get(String(existingForNumber.id)) as Record<string, unknown>;
-      const updatedRound = db
-        .prepare('SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?')
-        .get(input.roundId) as { total_predictions_count: number; total_points_staked: number };
+      const updatedPred = (await db.get<Record<string, unknown>>(
+        'SELECT * FROM player_predictions WHERE id = ?',
+        [String(existingForNumber.id)]
+      ))!;
+      const updatedRound = (await db.get<{
+        total_predictions_count: number;
+        total_points_staked: number;
+      }>('SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?', [
+        input.roundId,
+      ]))!;
 
       return {
         prediction: mapPrediction(updatedPred),
-        wallet: getWalletByUserId(db, input.userId)!,
+        wallet: (await getWalletByUserId(db, input.userId))!,
         roundTotals: {
-          totalPredictionsCount: updatedRound.total_predictions_count,
-          totalPointsStaked: updatedRound.total_points_staked,
+          totalPredictionsCount: Number(updatedRound.total_predictions_count),
+          totalPointsStaked: Number(updatedRound.total_points_staked),
         },
         duplicate: false,
       };
     }
 
-    // New selection on this number
-    if (!cfg.allowMultipleNumbers && activeSelections.cnt >= 1) {
+    if (!cfg.allowMultipleNumbers && Number(activeSelections.cnt) >= 1) {
       throw new AppError(409, 'SINGLE_NUMBER_ONLY', 'Only one number selection per round is allowed');
     }
-    if (activeSelections.cnt >= cfg.maxSelectionsPerRound) {
+    if (Number(activeSelections.cnt) >= cfg.maxSelectionsPerRound) {
       throw new AppError(
         409,
         'MAX_SELECTIONS_REACHED',
         `Maximum ${cfg.maxSelectionsPerRound} number selections allowed per round`
       );
     }
-    if (input.pointsStaked > wallet.balance) {
+    if (input.pointsStaked > curBalance) {
       throw new AppError(400, 'INSUFFICIENT_POINTS', 'Insufficient virtual demo points');
     }
 
-    // Clean up any previously cancelled row on the same (round_id, user_id, selected_number)
-    db.prepare(
-      "DELETE FROM player_predictions WHERE round_id = ? AND user_id = ? AND selected_number = ? AND status = 'CANCELLED'"
-    ).run(input.roundId, input.userId, input.selectedNumber);
+    await db.run(
+      "DELETE FROM player_predictions WHERE round_id = ? AND user_id = ? AND selected_number = ? AND status = 'CANCELLED'",
+      [input.roundId, input.userId, input.selectedNumber]
+    );
 
     const predId = crypto.randomUUID();
-    const balanceAfter = wallet.balance - input.pointsStaked;
+    const balanceAfter = curBalance - input.pointsStaked;
 
-    db.prepare(`
+    await db.run(
+      `
       UPDATE virtual_point_wallets
       SET balance = ?, total_staked = total_staked + ?, updated_at = ?
       WHERE user_id = ?
-    `).run(balanceAfter, input.pointsStaked, now, input.userId);
+    `,
+      [balanceAfter, input.pointsStaked, now, input.userId]
+    );
 
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO player_predictions (
         id, round_id, user_id, selected_number, points_staked, payout_points, status, idempotency_key, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, 0, 'PENDING', ?, ?, ?)
-    `).run(predId, input.roundId, input.userId, input.selectedNumber, input.pointsStaked, input.idempotencyKey, now, now);
+    `,
+      [predId, input.roundId, input.userId, input.selectedNumber, input.pointsStaked, input.idempotencyKey, now, now]
+    );
 
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO virtual_point_transactions (
         id, user_id, tx_type, amount, balance_before, balance_after, reason, reference_id, idempotency_key, created_at
       ) VALUES (?, ?, 'PREDICTION_STAKE', ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
-      input.userId,
-      -input.pointsStaked,
-      wallet.balance,
-      balanceAfter,
-      `Demo prediction on #${input.selectedNumber} (Round #${round.round_number})`,
-      predId,
-      input.idempotencyKey,
-      now
+    `,
+      [
+        crypto.randomUUID(),
+        input.userId,
+        -input.pointsStaked,
+        curBalance,
+        balanceAfter,
+        `Demo prediction on #${input.selectedNumber} (Round #${round.round_number})`,
+        predId,
+        input.idempotencyKey,
+        now,
+      ]
     );
 
-    db.prepare(`
+    await db.run(
+      `
       UPDATE game_rounds
       SET total_predictions_count = total_predictions_count + 1,
           total_points_staked = total_points_staked + ?,
           updated_at = ?
       WHERE id = ?
-    `).run(input.pointsStaked, now, input.roundId);
+    `,
+      [input.pointsStaked, now, input.roundId]
+    );
 
-    const createdPred = db.prepare('SELECT * FROM player_predictions WHERE id = ?').get(predId) as Record<
-      string,
-      unknown
-    >;
-    const updatedRound = db
-      .prepare('SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?')
-      .get(input.roundId) as { total_predictions_count: number; total_points_staked: number };
+    const createdPred = (await db.get<Record<string, unknown>>(
+      'SELECT * FROM player_predictions WHERE id = ?',
+      [predId]
+    ))!;
+    const updatedRound = (await db.get<{
+      total_predictions_count: number;
+      total_points_staked: number;
+    }>('SELECT total_predictions_count, total_points_staked FROM game_rounds WHERE id = ?', [
+      input.roundId,
+    ]))!;
 
     return {
       prediction: mapPrediction(createdPred),
-      wallet: getWalletByUserId(db, input.userId)!,
+      wallet: (await getWalletByUserId(db, input.userId))!,
       roundTotals: {
-        totalPredictionsCount: updatedRound.total_predictions_count,
-        totalPointsStaked: updatedRound.total_points_staked,
+        totalPredictionsCount: Number(updatedRound.total_predictions_count),
+        totalPointsStaked: Number(updatedRound.total_points_staked),
       },
       duplicate: false,
     };
   });
 }
 
-export function cancelPredictionAtomic(
-  db: DatabaseSync,
+export async function cancelPredictionAtomic(
+  db: DbClient,
   userId: string,
   predictionId: string
-): { wallet: NonNullable<ReturnType<typeof getWalletByUserId>>; roundId: string } {
-  return withTransaction(db, () => {
-    const cfg = getGameConfig(db);
+): Promise<{ wallet: NonNullable<Awaited<ReturnType<typeof getWalletByUserId>>>; roundId: string }> {
+  return db.withTransaction(async () => {
+    const profile = await db.get<{
+      status: string;
+      can_participate: boolean | number;
+      participation_note: string | null;
+    }>('SELECT status, can_participate, participation_note FROM profiles WHERE id = ?', [userId]);
+    if (!profile || profile.status !== 'active') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account is suspended and cannot participate');
+    }
+    if (!Boolean(profile.can_participate)) {
+      throw new AppError(
+        403,
+        'PARTICIPATION_DISABLED',
+        profile.participation_note
+          ? `Game participation disabled by admin: ${profile.participation_note}`
+          : 'Your game participation has been disabled by an administrator'
+      );
+    }
+
+    const cfg = await getGameConfig(db);
     if (!cfg.allowEditBeforeClose) {
       throw new AppError(403, 'EDIT_DISABLED', 'Cancelling predictions is disabled by admin');
     }
 
-    const pred = db
-      .prepare('SELECT * FROM player_predictions WHERE id = ? AND user_id = ?')
-      .get(predictionId, userId) as Record<string, unknown> | undefined;
+    const pred = await db.get<Record<string, unknown>>(
+      'SELECT * FROM player_predictions WHERE id = ? AND user_id = ?',
+      [predictionId, userId]
+    );
     if (!pred) throw new AppError(404, 'PREDICTION_NOT_FOUND', 'Prediction not found');
     if (pred.status !== 'PENDING') {
       throw new AppError(409, 'CANNOT_CANCEL', 'Only pending predictions can be cancelled');
     }
 
-    const round = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(String(pred.round_id)) as Record<
-      string,
-      unknown
-    >;
+    const round = (await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      String(pred.round_id),
+    ]))!;
     if (round.status !== 'BETTING_OPEN') {
       throw new AppError(409, 'BETTING_CLOSED', 'Cannot cancel after betting closes');
     }
 
-    const wallet = db
-      .prepare('SELECT balance FROM virtual_point_wallets WHERE user_id = ?')
-      .get(userId) as { balance: number };
+    const lockSuffix = db.driver === 'postgres' ? ' FOR UPDATE' : '';
+    const wallet = (await db.get<{ balance: number; total_staked: number }>(
+      `SELECT balance, total_staked FROM virtual_point_wallets WHERE user_id = ?${lockSuffix}`,
+      [userId]
+    ))!;
+    const curBal = Number(wallet.balance);
     const refund = Number(pred.points_staked);
-    const after = wallet.balance + refund;
+    const after = curBal + refund;
+    const nextWalletStaked = Math.max(0, Number(wallet.total_staked) - refund);
+    const nextRoundCount = Math.max(0, Number(round.total_predictions_count) - 1);
+    const nextRoundStaked = Math.max(0, Number(round.total_points_staked) - refund);
     const now = new Date().toISOString();
 
-    db.prepare("UPDATE player_predictions SET status = 'CANCELLED', updated_at = ? WHERE id = ?").run(now, predictionId);
-    db.prepare(
-      'UPDATE virtual_point_wallets SET balance = ?, total_staked = MAX(0, total_staked - ?), updated_at = ? WHERE user_id = ?'
-    ).run(after, refund, now, userId);
+    await db.run("UPDATE player_predictions SET status = 'CANCELLED', updated_at = ? WHERE id = ?", [
+      now,
+      predictionId,
+    ]);
+    await db.run(
+      'UPDATE virtual_point_wallets SET balance = ?, total_staked = ?, updated_at = ? WHERE user_id = ?',
+      [after, nextWalletStaked, now, userId]
+    );
 
-    db.prepare(`
+    await db.run(
+      `
       INSERT INTO virtual_point_transactions (
         id, user_id, tx_type, amount, balance_before, balance_after, reason, reference_id, created_at
       ) VALUES (?, ?, 'PREDICTION_REFUND', ?, ?, ?, ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
-      userId,
-      refund,
-      wallet.balance,
-      after,
-      `Cancelled prediction on #${pred.selected_number} (Round #${round.round_number})`,
-      predictionId,
-      now
+    `,
+      [
+        crypto.randomUUID(),
+        userId,
+        refund,
+        curBal,
+        after,
+        `Cancelled prediction on #${pred.selected_number} (Round #${round.round_number})`,
+        predictionId,
+        now,
+      ]
     );
 
-    db.prepare(`
+    await db.run(
+      `
       UPDATE game_rounds
-      SET total_predictions_count = MAX(0, total_predictions_count - 1),
-          total_points_staked = MAX(0, total_points_staked - ?),
+      SET total_predictions_count = ?,
+          total_points_staked = ?,
           updated_at = ?
       WHERE id = ?
-    `).run(refund, now, String(round.id));
+    `,
+      [nextRoundCount, nextRoundStaked, now, String(round.id)]
+    );
 
-    return { wallet: getWalletByUserId(db, userId)!, roundId: String(round.id) };
+    return { wallet: (await getWalletByUserId(db, userId))!, roundId: String(round.id) };
   });
 }
 
-export function settleRoundAtomic(
-  db: DatabaseSync,
+export async function settleRoundAtomic(
+  db: DbClient,
   input: {
     roundId: string;
     winningNumber: number;
     resultMode: ResultMode;
     isManualDemo: boolean;
   }
-): { result: GameResultRecord; affectedUserIds: string[] } {
-  return withTransaction(db, () => {
-    const existingResult = db.prepare('SELECT * FROM game_results WHERE round_id = ?').get(input.roundId) as
-      | Record<string, unknown>
-      | undefined;
+): Promise<{ result: GameResultRecord; affectedUserIds: string[] }> {
+  return db.withTransaction(async () => {
+    const existingResult = await db.get<Record<string, unknown>>(
+      'SELECT * FROM game_results WHERE round_id = ?',
+      [input.roundId]
+    );
 
     if (existingResult) {
       return {
@@ -695,19 +897,23 @@ export function settleRoundAtomic(
           totalStaked: Number(existingResult.total_staked),
           totalPayout: Number(existingResult.total_payout),
           winnersCount: Number(existingResult.winners_count),
-          generatedAt: String(existingResult.generated_at),
+          generatedAt: toIsoString(existingResult.generated_at),
         },
         affectedUserIds: [],
       };
     }
 
-    const round = db.prepare('SELECT * FROM game_rounds WHERE id = ?').get(input.roundId) as Record<string, unknown>;
-    const cfg = getGameConfig(db);
-    const preds = db
-      .prepare("SELECT * FROM player_predictions WHERE round_id = ? AND status = 'PENDING'")
-      .all(input.roundId) as Array<Record<string, unknown>>;
+    const round = (await db.get<Record<string, unknown>>('SELECT * FROM game_rounds WHERE id = ?', [
+      input.roundId,
+    ]))!;
+    const cfg = await getGameConfig(db);
+    const preds = await db.query<Record<string, unknown>>(
+      "SELECT * FROM player_predictions WHERE round_id = ? AND status = 'PENDING'",
+      [input.roundId]
+    );
 
     const now = new Date().toISOString();
+    const lockSuffix = db.driver === 'postgres' ? ' FOR UPDATE' : '';
     let totalStaked = 0;
     let totalPayout = 0;
     let winnersCount = 0;
@@ -724,69 +930,81 @@ export function settleRoundAtomic(
         winnersCount += 1;
         totalPayout += payout;
 
-        db.prepare("UPDATE player_predictions SET status = 'WON', payout_points = ?, updated_at = ? WHERE id = ?").run(
-          payout,
-          now,
-          String(p.id)
+        await db.run(
+          "UPDATE player_predictions SET status = 'WON', payout_points = ?, updated_at = ? WHERE id = ?",
+          [payout, now, String(p.id)]
         );
 
-        const wallet = db
-          .prepare('SELECT balance FROM virtual_point_wallets WHERE user_id = ?')
-          .get(userId) as { balance: number };
-        const after = Math.min(cfg.maxWalletCap, wallet.balance + payout);
-        const credited = after - wallet.balance;
+        const wallet = (await db.get<{ balance: number }>(
+          `SELECT balance FROM virtual_point_wallets WHERE user_id = ?${lockSuffix}`,
+          [userId]
+        ))!;
+        const curBal = Number(wallet.balance);
+        const after = Math.min(cfg.maxWalletCap, curBal + payout);
+        const credited = after - curBal;
 
-        db.prepare(`
+        await db.run(
+          `
           UPDATE virtual_point_wallets
           SET balance = ?, total_won = total_won + ?, updated_at = ?
           WHERE user_id = ?
-        `).run(after, credited, now, userId);
+        `,
+          [after, credited, now, userId]
+        );
 
-        db.prepare(`
+        await db.run(
+          `
           INSERT INTO virtual_point_transactions (
             id, user_id, tx_type, amount, balance_before, balance_after, reason, reference_id, created_at
           ) VALUES (?, ?, 'PREDICTION_WIN', ?, ?, ?, ?, ?, ?)
-        `).run(
-          crypto.randomUUID(),
-          userId,
-          credited,
-          wallet.balance,
-          after,
-          `Winning demo prediction #${input.winningNumber} (Round #${round.round_number})`,
-          String(p.id),
-          now
+        `,
+          [
+            crypto.randomUUID(),
+            userId,
+            credited,
+            curBal,
+            after,
+            `Winning demo prediction #${input.winningNumber} (Round #${round.round_number})`,
+            String(p.id),
+            now,
+          ]
         );
       } else {
-        db.prepare("UPDATE player_predictions SET status = 'LOST', payout_points = 0, updated_at = ? WHERE id = ?").run(
-          now,
-          String(p.id)
+        await db.run(
+          "UPDATE player_predictions SET status = 'LOST', payout_points = 0, updated_at = ? WHERE id = ?",
+          [now, String(p.id)]
         );
       }
     }
 
     const resultId = crypto.randomUUID();
-    const revealSeed = input.isManualDemo ? 'MANUAL_DEMO_OVERRIDE' : String(round.secret_seed);
-    db.prepare(`
+    const revealSeed = input.isManualDemo
+      ? 'MANUAL_DEMO_OVERRIDE'
+      : String(round.secret_seed ?? round.secret_seed_encrypted);
+    await db.run(
+      `
       INSERT INTO game_results (
         id, round_id, round_number, winning_number, result_mode, is_manual_demo,
         algorithm_version, commit_hash, reveal_seed, total_staked, total_payout, winners_count,
         generated_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      resultId,
-      input.roundId,
-      Number(round.round_number),
-      input.winningNumber,
-      input.resultMode,
-      input.isManualDemo ? 1 : 0,
-      String(round.algorithm_version),
-      String(round.commit_hash),
-      revealSeed,
-      totalStaked,
-      totalPayout,
-      winnersCount,
-      now,
-      now
+    `,
+      [
+        resultId,
+        input.roundId,
+        Number(round.round_number),
+        input.winningNumber,
+        input.resultMode,
+        input.isManualDemo,
+        String(round.algorithm_version),
+        String(round.commit_hash),
+        revealSeed,
+        totalStaked,
+        totalPayout,
+        winnersCount,
+        now,
+        now,
+      ]
     );
 
     return {
@@ -810,34 +1028,40 @@ export function settleRoundAtomic(
   });
 }
 
-export function getPlayerPredictions(
-  db: DatabaseSync,
+export async function getPlayerPredictions(
+  db: DbClient,
   userId: string,
   roundId?: string,
   limit = 50
-): PlayerPrediction[] {
-  const sql = roundId
-    ? `SELECT pp.*, gr.round_number FROM player_predictions pp JOIN game_rounds gr ON gr.id = pp.round_id WHERE pp.user_id = ? AND pp.round_id = ? AND pp.status != 'CANCELLED' ORDER BY pp.created_at DESC`
-    : `SELECT pp.*, gr.round_number FROM player_predictions pp JOIN game_rounds gr ON gr.id = pp.round_id WHERE pp.user_id = ? ORDER BY pp.created_at DESC LIMIT ?`;
-
-  const rows = (roundId
-    ? db.prepare(sql).all(userId, roundId)
-    : db.prepare(sql).all(userId, limit)) as Array<Record<string, unknown>>;
+): Promise<PlayerPrediction[]> {
+  const rows = roundId
+    ? await db.query<Record<string, unknown>>(
+        `SELECT pp.*, gr.round_number FROM player_predictions pp JOIN game_rounds gr ON gr.id = pp.round_id WHERE pp.user_id = ? AND pp.round_id = ? AND pp.status != 'CANCELLED' ORDER BY pp.created_at DESC`,
+        [userId, roundId]
+      )
+    : await db.query<Record<string, unknown>>(
+        `SELECT pp.*, gr.round_number FROM player_predictions pp JOIN game_rounds gr ON gr.id = pp.round_id WHERE pp.user_id = ? ORDER BY pp.created_at DESC LIMIT ?`,
+        [userId, limit]
+      );
 
   return rows.map(mapPrediction);
 }
 
-export function getRoundPredictionsForAdmin(db: DatabaseSync, roundId: string): PlayerPrediction[] {
-  const rows = db
-    .prepare(`
+export async function getRoundPredictionsForAdmin(
+  db: DbClient,
+  roundId: string
+): Promise<PlayerPrediction[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    `
       SELECT pp.*, p.username, gr.round_number
       FROM player_predictions pp
       JOIN profiles p ON p.id = pp.user_id
       JOIN game_rounds gr ON gr.id = pp.round_id
       WHERE pp.round_id = ? AND pp.status != 'CANCELLED'
       ORDER BY pp.created_at DESC
-    `)
-    .all(roundId) as Array<Record<string, unknown>>;
+    `,
+    [roundId]
+  );
   return rows.map(mapPrediction);
 }
 
@@ -853,7 +1077,7 @@ function mapPrediction(row: Record<string, unknown>): PlayerPrediction {
     payoutPoints: Number(row.payout_points),
     status: row.status as PlayerPrediction['status'],
     idempotencyKey: String(row.idempotency_key),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
+    createdAt: toIsoString(row.created_at),
+    updatedAt: toIsoString(row.updated_at),
   };
 }

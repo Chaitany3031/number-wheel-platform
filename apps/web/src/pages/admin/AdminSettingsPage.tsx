@@ -6,7 +6,7 @@ import type {
   AuthProviderConfig,
   PlatformSettings,
 } from '@wheel-platform/shared';
-import { apiFetch } from '../../services/api';
+import { apiFetch, formatActionableError } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
 
 export const AdminSettingsPage: React.FC = () => {
@@ -44,8 +44,8 @@ export const AdminSettingsPage: React.FC = () => {
       pushToast({ title: 'Platform Settings Updated', variant: 'success' });
     } catch (err) {
       pushToast({
-        title: 'Save Failed',
-        message: err instanceof Error ? err.message : 'Error',
+        title: 'Unable to Save Platform Settings',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }
@@ -62,7 +62,7 @@ export const AdminSettingsPage: React.FC = () => {
     } catch (err) {
       pushToast({
         title: 'Provider Toggle Blocked',
-        message: err instanceof Error ? err.message : 'Credentials not configured',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }

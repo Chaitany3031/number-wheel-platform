@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const apiRootDir = path.resolve(__dirname, '../..');
 dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
 dotenv.config();
 
@@ -15,10 +16,8 @@ export const env = {
     .filter(Boolean),
   dbDriver: (process.env.DB_DRIVER ?? 'sqlite') as 'sqlite' | 'postgres',
   sqlitePath: process.env.SQLITE_PATH
-    ? path.resolve(process.cwd(), process.env.SQLITE_PATH)
-    : process.env.VERCEL === '1'
-    ? '/tmp/game-platform.sqlite'
-    : path.resolve(process.cwd(), './data/game-platform.sqlite'),
+    ? path.resolve(apiRootDir, process.env.SQLITE_PATH)
+    : path.resolve(apiRootDir, 'data/game-platform.sqlite'),
   databaseUrl: process.env.DATABASE_URL ?? '',
   authProvider: (process.env.AUTH_PROVIDER ?? 'local') as 'local' | 'supabase',
   jwtSecret:
@@ -36,3 +35,12 @@ export const env = {
   seedAdminEmail: process.env.SEED_ADMIN_EMAIL ?? 'admin@wheelplatform.demo',
   seedAdminPassword: process.env.SEED_ADMIN_PASSWORD ?? 'SuperAdmin@Demo2026!',
 };
+
+if (env.nodeEnv === 'production') {
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
+    throw new Error('FATAL: JWT_SECRET (min 32 chars) must be explicitly set in production');
+  }
+  if (env.dbDriver === 'postgres' && !env.databaseUrl) {
+    throw new Error('FATAL: DATABASE_URL must be set when DB_DRIVER=postgres');
+  }
+}

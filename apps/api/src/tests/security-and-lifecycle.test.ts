@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { createPlatformServer } from '../app.js';
 import { SQLITE_SCHEMA_SQL } from '../db/sqliteSchema.js';
 import { resetDbForTests } from '../db/database.js';
+import { translatePlaceholdersToPg } from '../db/dbClient.js';
 import { env } from '../config/env.js';
 import { paymentProvider } from '../modules/payments/payment-provider.js';
 
@@ -25,9 +26,9 @@ async function jsonReq(baseUrl: string, urlPath: string, opts: RequestInit = {})
 
 describe('Comprehensive Security, Concurrency, Recovery & Admin Lifecycle', () => {
   it('handles concurrent predictions, negative balance prevention, session revocation, ad toggling, and manual demo mode', async () => {
-    const db = new DatabaseSync(':memory:');
-    db.exec(SQLITE_SCHEMA_SQL);
-    resetDbForTests(db);
+    const raw = new DatabaseSync(':memory:');
+    raw.exec(SQLITE_SCHEMA_SQL);
+    const db = resetDbForTests(raw);
     const ctx = await createPlatformServer({ db, autoStartEngine: true });
     await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', () => resolve()));
     const port = (ctx.server.address() as { port: number }).port;
@@ -175,7 +176,7 @@ describe('Comprehensive Security, Concurrency, Recovery & Admin Lifecycle', () =
       ws2.close();
     } finally {
       await ctx.shutdown();
-      db.close();
+      await db.close();
     }
   });
 
@@ -184,27 +185,27 @@ describe('Comprehensive Security, Concurrency, Recovery & Admin Lifecycle', () =
     fs.mkdirSync(path.dirname(tmpSqlite), { recursive: true });
 
     try {
-      const db1 = new DatabaseSync(tmpSqlite);
-      db1.exec(SQLITE_SCHEMA_SQL);
-      resetDbForTests(db1);
+      const raw1 = new DatabaseSync(tmpSqlite);
+      raw1.exec(SQLITE_SCHEMA_SQL);
+      const db1 = resetDbForTests(raw1);
       const ctx1 = await createPlatformServer({ db: db1, autoStartEngine: true });
-      const snap1 = ctx1.engine.getSnapshot();
+      const snap1 = await ctx1.engine.getSnapshot();
       assert.ok(snap1.round);
       const roundId1 = snap1.round.id;
       const roundNum1 = snap1.round.roundNumber;
       await ctx1.shutdown();
-      db1.close();
+      await db1.close();
 
       // Restart with a fresh DB handle pointing to the same persistent SQLite file
-      const db2 = new DatabaseSync(tmpSqlite);
-      resetDbForTests(db2);
+      const raw2 = new DatabaseSync(tmpSqlite);
+      const db2 = resetDbForTests(raw2);
       const ctx2 = await createPlatformServer({ db: db2, autoStartEngine: true });
-      const snap2 = ctx2.engine.getSnapshot();
+      const snap2 = await ctx2.engine.getSnapshot();
       assert.ok(snap2.round);
       assert.equal(snap2.round.id, roundId1);
       assert.equal(snap2.round.roundNumber, roundNum1);
       await ctx2.shutdown();
-      db2.close();
+      await db2.close();
     } finally {
       for (const suffix of ['', '-wal', '-shm']) {
         if (fs.existsSync(`${tmpSqlite}${suffix}`)) {
@@ -238,5 +239,118 @@ describe('Comprehensive Security, Concurrency, Recovery & Admin Lifecycle', () =
       assert.match(sql, new RegExp(`ENABLE ROW LEVEL SECURITY`, 'i'));
       assert.ok(sql.includes(`public.${table}`), `Missing RLS entry for ${table}`);
     }
+  });
+
+  it('supports safe refresh rotation with grace window, participation blocking, redacted logging, and system health', async () => {
+    const raw = new DatabaseSync(':memory:');
+    raw.exec(SQLITE_SCHEMA_SQL);
+    const db = resetDbForTests(raw);
+    const ctx = await createPlatformServer({ db, autoStartEngine: true });
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (ctx.server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const p1Login = await jsonReq(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ identifier: 'player1', password: 'Player@123' }),
+      });
+      const adminLogin = await jsonReq(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ identifier: env.seedAdminEmail, password: env.seedAdminPassword }),
+      });
+      const oldToken = p1Login.body.token as string;
+      const p1Id = p1Login.body.user.id as string;
+      const adminToken = adminLogin.body.token as string;
+
+      // Refresh token rotation
+      const refreshRes = await jsonReq(baseUrl, '/api/auth/refresh', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${oldToken}` },
+      });
+      assert.equal(refreshRes.status, 200);
+      const newToken = refreshRes.body.token as string;
+      assert.notEqual(newToken, oldToken);
+
+      // Concurrent grace window: both old in-flight token and rotated token succeed
+      const [meOld, meNew] = await Promise.all([
+        jsonReq(baseUrl, '/api/auth/me', { headers: { Authorization: `Bearer ${oldToken}` } }),
+        jsonReq(baseUrl, '/api/auth/me', { headers: { Authorization: `Bearer ${newToken}` } }),
+      ]);
+      assert.equal(meOld.status, 200);
+      assert.equal(meNew.status, 200);
+
+      // Admin blocks player1 participation
+      const blockRes = await jsonReq(baseUrl, `/api/admin/users/${p1Id}/participation`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ canParticipate: false, reason: 'QA participation restriction test' }),
+      });
+      assert.equal(blockRes.status, 200);
+      assert.equal(blockRes.body.user.canParticipate, false);
+
+      const stateRes = await jsonReq(baseUrl, '/api/game/state');
+      const roundId = stateRes.body.round.id as string;
+
+      // Blocked player cannot participate
+      const blockedBet = await jsonReq(baseUrl, '/api/predictions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${newToken}` },
+        body: JSON.stringify({
+          roundId,
+          selectedNumber: 4,
+          pointsStaked: 10,
+          idempotencyKey: crypto.randomUUID(),
+        }),
+      });
+      assert.equal(blockedBet.status, 403);
+
+      // Audit log captured diff & requestId
+      const auditRes = await jsonReq(baseUrl, '/api/admin/audit-logs?limit=5', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(auditRes.status, 200);
+      const partLog = auditRes.body.logs.find(
+        (l: { action: string }) => l.action === 'PARTICIPATION_DISABLED'
+      );
+      assert.ok(partLog);
+      assert.equal(partLog.previousValue.canParticipate, true);
+      assert.equal(partLog.newValue.canParticipate, false);
+      assert.ok(partLog.requestId);
+
+      // Redacted client error log & system health
+      await jsonReq(baseUrl, '/api/logs/client-error', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${newToken}` },
+        body: JSON.stringify({
+          severity: 'warn',
+          errorCode: 'TEST_ERR',
+          message: 'Failure with Bearer supersecretjwt12345',
+          component: 'ArenaPage',
+          operation: 'submit',
+          recoveryStatus: 'recovered',
+        }),
+      });
+
+      const healthRes = await jsonReq(baseUrl, '/api/admin/system-health', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.body.databaseConnected, true);
+      const logged = healthRes.body.recentErrors[0];
+      assert.ok(!logged.message.includes('supersecretjwt12345'));
+      assert.ok(logged.message.includes('[REDACTED]'));
+    } finally {
+      await ctx.shutdown();
+      await db.close();
+    }
+  });
+
+  it('translates ? placeholders to PostgreSQL $1..$n safely outside quotes', () => {
+    const sql = "SELECT * FROM profiles WHERE email = ? AND status = 'what?' AND username = ?";
+    assert.equal(
+      translatePlaceholdersToPg(sql),
+      "SELECT * FROM profiles WHERE email = $1 AND status = 'what?' AND username = $2"
+    );
   });
 });

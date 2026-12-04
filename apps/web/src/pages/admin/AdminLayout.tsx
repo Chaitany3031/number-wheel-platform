@@ -5,8 +5,10 @@ import {
   Coins,
   FileText,
   Gamepad2,
+  HeartPulse,
   LayoutDashboard,
   Megaphone,
+  Radio,
   Settings,
   ShieldAlert,
   Users,
@@ -15,12 +17,14 @@ import { useAuth } from '../../context/AuthContext';
 
 const ADMIN_LINKS = [
   { to: '/admin', label: 'Overview', icon: LayoutDashboard },
+  { to: '/admin/live', label: 'Live Monitor', icon: Radio },
   { to: '/admin/game', label: 'Game Control', icon: Gamepad2 },
-  { to: '/admin/users', label: 'Users & Sessions', icon: Users },
+  { to: '/admin/users', label: 'Users & Participation', icon: Users },
   { to: '/admin/points', label: 'Virtual Points', icon: Coins },
   { to: '/admin/ads', label: 'Advertisements', icon: Megaphone },
   { to: '/admin/settings', label: 'Platform Settings', icon: Settings },
   { to: '/admin/audit', label: 'Audit & Support', icon: FileText },
+  { to: '/admin/health', label: 'System Health', icon: HeartPulse },
 ];
 
 export const AdminLayout: React.FC = () => {

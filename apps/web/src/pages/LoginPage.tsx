@@ -90,40 +90,42 @@ export const LoginPage: React.FC = () => {
           </button>
         </form>
 
-        {/* Client Demo Quick-Fill Credentials */}
-        <div className="mt-5 rounded-xl border border-amber-500/25 bg-black/40 p-3">
-          <div className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
-            <ShieldCheck className="h-3.5 w-3.5" /> Demo Showcase Accounts
+        {/* Client Demo Quick-Fill Credentials (dev/staging only; disabled in production builds) */}
+        {(!import.meta.env.PROD || import.meta.env.VITE_SHOW_DEMO_LOGIN === 'true') && (
+          <div className="mt-5 rounded-xl border border-amber-500/25 bg-black/40 p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+              <ShieldCheck className="h-3.5 w-3.5" /> Demo Showcase Accounts
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => quickFill('player1', 'Player@123')}
+                className="rounded-lg border border-stone-700 bg-stone-900/80 px-2.5 py-1.5 text-left hover:border-emerald-400"
+              >
+                <div className="font-semibold text-emerald-300">Demo Player 1</div>
+                <div className="text-[10px] text-stone-400">player1 / Player@123</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => quickFill('player2', 'Player@123')}
+                className="rounded-lg border border-stone-700 bg-stone-900/80 px-2.5 py-1.5 text-left hover:border-emerald-400"
+              >
+                <div className="font-semibold text-emerald-300">Demo Player 2</div>
+                <div className="text-[10px] text-stone-400">player2 / Player@123</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => quickFill('admin@wheelplatform.demo', 'SuperAdmin@Demo2026!')}
+                className="col-span-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-left hover:border-amber-300"
+              >
+                <div className="font-semibold text-amber-300">Super Admin</div>
+                <div className="text-[10px] text-stone-400">
+                  admin@wheelplatform.demo / SuperAdmin@Demo2026!
+                </div>
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => quickFill('player1', 'Player@123')}
-              className="rounded-lg border border-stone-700 bg-stone-900/80 px-2.5 py-1.5 text-left hover:border-emerald-400"
-            >
-              <div className="font-semibold text-emerald-300">Demo Player 1</div>
-              <div className="text-[10px] text-stone-400">player1 / Player@123</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => quickFill('player2', 'Player@123')}
-              className="rounded-lg border border-stone-700 bg-stone-900/80 px-2.5 py-1.5 text-left hover:border-emerald-400"
-            >
-              <div className="font-semibold text-emerald-300">Demo Player 2</div>
-              <div className="text-[10px] text-stone-400">player2 / Player@123</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => quickFill('admin@wheelplatform.demo', 'SuperAdmin@Demo2026!')}
-              className="col-span-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-left hover:border-amber-300"
-            >
-              <div className="font-semibold text-amber-300">Super Admin</div>
-              <div className="text-[10px] text-stone-400">
-                admin@wheelplatform.demo / SuperAdmin@Demo2026!
-              </div>
-            </button>
-          </div>
-        </div>
+        )}
 
         <p className="mt-4 text-center text-xs text-stone-400">
           Need a new demo account?{' '}

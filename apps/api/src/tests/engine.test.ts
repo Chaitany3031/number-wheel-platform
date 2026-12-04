@@ -6,6 +6,7 @@ import { verifyCommitRevealRound } from '@wheel-platform/shared';
 import { createPlatformServer, type PlatformServerContext } from '../app.js';
 import { SQLITE_SCHEMA_SQL } from '../db/sqliteSchema.js';
 import { resetDbForTests } from '../db/database.js';
+import type { DbClient } from '../db/dbClient.js';
 import { env } from '../config/env.js';
 
 async function jsonReq(baseUrl: string, path: string, opts: RequestInit = {}) {
@@ -23,12 +24,12 @@ async function jsonReq(baseUrl: string, path: string, opts: RequestInit = {}) {
 describe('Single-Server Number Wheel API & Security', () => {
   let ctx: PlatformServerContext;
   let baseUrl: string;
-  let db: DatabaseSync;
+  let db: DbClient;
 
   beforeEach(async () => {
-    db = new DatabaseSync(':memory:');
-    db.exec(SQLITE_SCHEMA_SQL);
-    resetDbForTests(db);
+    const raw = new DatabaseSync(':memory:');
+    raw.exec(SQLITE_SCHEMA_SQL);
+    db = resetDbForTests(raw);
     ctx = await createPlatformServer({ db, autoStartEngine: true });
     await new Promise<void>((resolve) => {
       ctx.server.listen(0, '127.0.0.1', () => resolve());
@@ -39,7 +40,7 @@ describe('Single-Server Number Wheel API & Security', () => {
 
   afterEach(async () => {
     await ctx.shutdown();
-    db.close();
+    await db.close();
   });
 
   it('enforces shared global state, atomic predictions, idempotency, and RBAC', async () => {

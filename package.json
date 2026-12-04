@@ -2,9 +2,6 @@
   "name": "number-wheel-platform",
   "version": "1.0.0",
   "private": true,
-  "engines": {
-    "node": "24.x"
-  },
   "description": "Free-to-play single-server multiplayer 0-9 number wheel platform with centralized Super Admin control",
   "workspaces": [
     "packages/shared",
@@ -18,7 +15,7 @@
     "build": "npm run build --workspace=packages/shared && npm run build --workspace=apps/api && npm run build --workspace=apps/web",
     "test:api": "npm run test --workspace=apps/api",
     "test:e2e": "playwright test",
-    "typecheck": "npm run typecheck --workspace=packages/shared && npm run typecheck --workspace=apps/api && npm run typecheck --workspace=apps/web"
+    "typecheck": "npm run build --workspace=packages/shared && npm run typecheck --workspace=packages/shared && npm run typecheck --workspace=apps/api && npm run typecheck --workspace=apps/web"
   },
   "devDependencies": {
     "@playwright/test": "^1.51.1",

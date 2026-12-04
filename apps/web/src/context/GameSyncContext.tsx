@@ -1,13 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type {
+  AdminNotification,
   Advertisement,
   AnnouncementItem,
   AuthProviderConfig,
   GameConfig,
   GameResultRecord,
+  LiveActivityEvent,
   PlatformSettings,
   PlayerPrediction,
   PublicGameRound,
+  UserPresenceRecord,
   WsServerMessage,
 } from '@wheel-platform/shared';
 import { apiFetch, getStoredToken } from '../services/api';
@@ -41,8 +44,12 @@ interface GameSyncContextValue {
   lastRoundWinning: number;
   onlineCount: number;
   remainingMs: number;
+  presences: UserPresenceRecord[];
+  liveEvents: LiveActivityEvent[];
+  adminNotifications: AdminNotification[];
   refreshBootstrap: () => Promise<void>;
   setMyPredictions: React.Dispatch<React.SetStateAction<PlayerPrediction[]>>;
+  clearAdminNotifications: () => void;
 }
 
 const GameSyncContext = createContext<GameSyncContextValue | null>(null);
@@ -60,7 +67,7 @@ function resolveWsUrl(token: string | null): string {
 }
 
 export function GameSyncProvider({ children }: { children: React.ReactNode }) {
-  const { user, setWallet, refreshMe, forceClearAuth } = useAuth();
+  const { user, setWallet, setUser, forceClearAuth } = useAuth();
   const { pushToast } = useToast();
 
   const [connected, setConnected] = useState(false);
@@ -75,6 +82,9 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
   const [lastRoundWinning, setLastRoundWinning] = useState<number>(0);
   const [onlineCount, setOnlineCount] = useState<number>(1);
   const [remainingMs, setRemainingMs] = useState<number>(0);
+  const [presences, setPresences] = useState<UserPresenceRecord[]>([]);
+  const [liveEvents, setLiveEvents] = useState<LiveActivityEvent[]>([]);
+  const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
 
   const clockOffsetRef = useRef<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -136,23 +146,25 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [round]);
 
-  // WebSocket live connection (with bounded retries when running on serverless hosts without VITE_WS_URL)
+  // WebSocket live connection with heartbeat & mobile sleep/wake recovery
   useEffect(() => {
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let failedAttempts = 0;
-    const isServerlessOrigin =
-      !import.meta.env.VITE_WS_URL && window.location.hostname.endsWith('.vercel.app');
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
     const connect = () => {
       if (closedByEffect) return;
-      if (isServerlessOrigin && failedAttempts >= 1) return;
       const ws = new WebSocket(resolveWsUrl(getStoredToken()));
       wsRef.current = ws;
 
       ws.onopen = () => {
-        failedAttempts = 0;
         setConnected(true);
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        heartbeatTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'HEARTBEAT' }));
+          }
+        }, 15_000);
       };
 
       ws.onmessage = (event) => {
@@ -184,7 +196,6 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
             setConfig(msg.config);
             setOnlineCount(msg.onlineCount);
             if (msg.round.status === 'BETTING_OPEN' || msg.round.status === 'WAITING') {
-              // Reset predictions array cleanly when entering a fresh round
               setMyPredictions((prev) => prev.filter((p) => p.roundId === msg.round.id));
             }
           } else if (msg.type === 'ROUND_RESULT') {
@@ -221,8 +232,42 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
                 });
               }
             }
+          } else if (msg.type === 'PRESENCE_SNAPSHOT') {
+            setOnlineCount(msg.onlineCount);
+            setPresences(msg.presences);
+          } else if (msg.type === 'LIVE_EVENT') {
+            setLiveEvents((prev) => [msg.event, ...prev].slice(0, 80));
+          } else if (msg.type === 'ADMIN_NOTIFICATION') {
+            setAdminNotifications((prev) => [msg.notification, ...prev].slice(0, 40));
+            pushToast({
+              title: msg.notification.title,
+              message: msg.notification.message,
+              variant: msg.notification.severity === 'warning' ? 'error' : 'info',
+            });
+          } else if (msg.type === 'PARTICIPATION_UPDATED') {
+            setUser((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    canParticipate: msg.canParticipate,
+                    participationNote: msg.reason,
+                  }
+                : prev
+            );
+            pushToast({
+              title: msg.canParticipate ? 'Participation Enabled' : 'Participation Disabled',
+              message: msg.reason,
+              variant: msg.canParticipate ? 'success' : 'error',
+            });
+          } else if (msg.type === 'ANNOUNCEMENT_PUBLISHED') {
+            setAnnouncements((prev) => [msg.announcement, ...prev.filter((a) => a.id !== msg.announcement.id)]);
+            pushToast({
+              title: msg.announcement.title,
+              message: msg.announcement.message,
+              variant: 'info',
+            });
           } else if (msg.type === 'SESSION_REVOKED') {
-            forceClearAuth();
+            forceClearAuth(msg.reason);
             pushToast({
               title: 'Session Ended',
               message: msg.reason,
@@ -236,60 +281,39 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
 
       ws.onclose = () => {
         setConnected(false);
-        failedAttempts += 1;
-        if (!closedByEffect && !(isServerlessOrigin && failedAttempts >= 1)) {
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        if (!closedByEffect) {
           reconnectTimer = setTimeout(connect, 1500);
         }
       };
     };
 
+    const handleWakeOrOnline = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshBootstrap();
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          wsRef.current?.close();
+          connect();
+        } else {
+          wsRef.current.send(JSON.stringify({ type: 'HEARTBEAT' }));
+        }
+      }
+    };
+
+    window.addEventListener('online', handleWakeOrOnline);
+    document.addEventListener('visibilitychange', handleWakeOrOnline);
+
     connect();
     return () => {
       closedByEffect = true;
+      window.removeEventListener('online', handleWakeOrOnline);
+      document.removeEventListener('visibilitychange', handleWakeOrOnline);
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [user?.id, forceClearAuth, pushToast, setWallet]);
-
-  // HTTP state polling fallback when WebSocket is disconnected (e.g. serverless preview)
-  useEffect(() => {
-    if (connected) return;
-    let lastSettledRoundId: string | null = null;
-    const poll = async () => {
-      try {
-        const snap = await apiFetch<{
-          serverNow: number;
-          round: PublicGameRound | null;
-          config: GameConfig;
-          recentResults: GameResultRecord[];
-          onlineCount: number;
-          myPredictions?: PlayerPrediction[];
-        }>('/api/game/state');
-        updateClockOffset(snap.serverNow);
-        setRound(snap.round);
-        setConfig(snap.config);
-        setRecentResults(snap.recentResults);
-        setOnlineCount(Math.max(1, snap.onlineCount));
-        if (snap.myPredictions) {
-          setMyPredictions(snap.myPredictions);
-        }
-        if (
-          user &&
-          snap.round &&
-          snap.round.status === 'RESULT_DECLARED' &&
-          lastSettledRoundId !== snap.round.id
-        ) {
-          lastSettledRoundId = snap.round.id;
-          void refreshMe();
-        }
-      } catch {
-        // Ignore transient poll errors
-      }
-    };
-    const id = setInterval(() => void poll(), 1500);
-    return () => clearInterval(id);
-  }, [connected, user, refreshMe]);
+  }, [user?.id, forceClearAuth, pushToast, refreshBootstrap, setUser, setWallet]);
 
   return (
     <GameSyncContext.Provider
@@ -306,8 +330,12 @@ export function GameSyncProvider({ children }: { children: React.ReactNode }) {
         lastRoundWinning,
         onlineCount,
         remainingMs,
+        presences,
+        liveEvents,
+        adminNotifications,
         refreshBootstrap,
         setMyPredictions,
+        clearAdminNotifications: () => setAdminNotifications([]),
       }}
     >
       {children}

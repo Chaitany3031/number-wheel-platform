@@ -4,7 +4,7 @@ import { Coins, RotateCcw, Save, Send } from 'lucide-react';
 import type { PointTransaction } from '@wheel-platform/shared';
 import { useGameSync } from '../../context/GameSyncContext';
 import { useToast } from '../../context/ToastContext';
-import { apiFetch } from '../../services/api';
+import { apiFetch, formatActionableError } from '../../services/api';
 
 export const AdminPointsPage: React.FC = () => {
   const { config } = useGameSync();
@@ -60,8 +60,8 @@ export const AdminPointsPage: React.FC = () => {
       pushToast({ title: 'Demo Token Policy Saved', variant: 'success' });
     } catch (err) {
       pushToast({
-        title: 'Save Failed',
-        message: err instanceof Error ? err.message : 'Error',
+        title: 'Unable to Save Token Policy',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }
@@ -97,8 +97,8 @@ export const AdminPointsPage: React.FC = () => {
       });
     } catch (err) {
       pushToast({
-        title: 'Adjustment Failed',
-        message: err instanceof Error ? err.message : 'Error',
+        title: 'Point Adjustment Rejected',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }
@@ -126,7 +126,7 @@ export const AdminPointsPage: React.FC = () => {
     } catch (err) {
       pushToast({
         title: 'Reversal Rejected',
-        message: err instanceof Error ? err.message : 'Error',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }

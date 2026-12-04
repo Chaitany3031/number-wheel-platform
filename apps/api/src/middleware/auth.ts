@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import type { UserProfile } from '@wheel-platform/shared';
+import type { DbClient } from '../db/dbClient.js';
 import type { IAuthProvider } from '../modules/auth/provider.js';
 import { AppError, getUserById } from '../db/userRepo.js';
 import { verifyPassword } from '../utils/crypto.js';
@@ -18,7 +18,7 @@ export function extractBearerToken(req: Request): string | null {
   return header.slice('Bearer '.length).trim() || null;
 }
 
-export function createAuthMiddleware(db: DatabaseSync, authProvider: IAuthProvider) {
+export function createAuthMiddleware(db: DbClient, authProvider: IAuthProvider) {
   const requireAuth = async (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
     try {
       const token = extractBearerToken(req);
@@ -61,8 +61,8 @@ export function createAuthMiddleware(db: DatabaseSync, authProvider: IAuthProvid
     });
   };
 
-  const assertAdminReauth = (userId: string, reauthPassword: string): void => {
-    const record = getUserById(db, userId);
+  const assertAdminReauth = async (userId: string, reauthPassword: string): Promise<void> => {
+    const record = await getUserById(db, userId);
     if (!record || !record.passwordHash || !verifyPassword(reauthPassword, record.passwordHash)) {
       throw new AppError(401, 'REAUTH_FAILED', 'Super Admin re-authentication password is incorrect');
     }

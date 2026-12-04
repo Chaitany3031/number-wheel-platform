@@ -40,8 +40,13 @@ export interface UserProfile {
   email: string;
   role: UserRole;
   status: UserStatus;
+  canParticipate: boolean;
+  mustChangePassword?: boolean;
+  participationNote?: string | null;
+  adminNotes?: string | null;
   suspendedReason?: string | null;
   lastLoginAt?: string | null;
+  lastActiveAt?: string | null;
   createdAt: string;
 }
 
@@ -223,9 +228,95 @@ export interface AuditLogEntry {
   targetType: string;
   targetId?: string | null;
   reason: string;
+  previousValue?: Record<string, unknown> | null;
+  newValue?: Record<string, unknown> | null;
+  requestId?: string | null;
+  success: boolean;
   payload: Record<string, unknown>;
   ipAddress?: string | null;
   createdAt: string;
+}
+
+export type PresenceStatus = 'online' | 'stale' | 'offline';
+
+export interface UserPresenceRecord {
+  userId: string;
+  sessionId: string | null;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  accountStatus: UserStatus;
+  onlineStatus: PresenceStatus;
+  connectionStatus: 'connected' | 'reconnecting' | 'disconnected';
+  currentRoom: string;
+  currentRoundId: string | null;
+  currentRoundNumber: number | null;
+  canParticipate: boolean;
+  hasParticipatedCurrentRound: boolean;
+  joinedAt: string;
+  lastSeenAt: string;
+  lastActiveAt: string;
+}
+
+export interface LiveActivityEvent {
+  id: string;
+  eventType: string;
+  userId?: string | null;
+  username?: string | null;
+  roundId?: string | null;
+  message: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AdminNotification {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning' | 'success' | 'error';
+  eventType: string;
+  userId?: string | null;
+  username?: string | null;
+  createdAt: string;
+}
+
+export interface ApplicationLogEntry {
+  id: string;
+  timestamp: string;
+  severity: 'info' | 'warn' | 'error' | 'critical';
+  environment: string;
+  errorCode: string;
+  message: string;
+  requestId?: string | null;
+  userId?: string | null;
+  component: string;
+  operation: string;
+  recoveryStatus: string;
+  stackTrace?: string | null;
+}
+
+export interface SystemHealthSnapshot {
+  status: 'healthy' | 'degraded';
+  timestamp: string;
+  uptimeSec: number;
+  environment: string;
+  backendAvailable: boolean;
+  databaseConnected: boolean;
+  authServiceStatus: 'healthy' | 'degraded';
+  realtimeStatus: 'healthy' | 'degraded';
+  activeWsConnections: number;
+  onlineUsersCount: number;
+  staleUsersCount: number;
+  engineState: EngineState;
+  currentRoundNumber: number | null;
+  counters: {
+    failedApiRequests: number;
+    failedDbOperations: number;
+    authRefreshFailures: number;
+    wsReconnects: number;
+    roundTransitionFailures: number;
+  };
+  recentErrors: ApplicationLogEntry[];
 }
 
 export type WsServerMessage =
@@ -237,6 +328,7 @@ export type WsServerMessage =
       recentResults: GameResultRecord[];
       onlineCount: number;
       myPredictions?: PlayerPrediction[];
+      canParticipate?: boolean;
     }
   | {
       type: 'SYNC_TICK';
@@ -277,6 +369,28 @@ export type WsServerMessage =
       type: 'WALLET_UPDATED';
       wallet: VirtualWallet;
       myPredictions?: PlayerPrediction[];
+    }
+  | {
+      type: 'PRESENCE_SNAPSHOT';
+      onlineCount: number;
+      presences: UserPresenceRecord[];
+    }
+  | {
+      type: 'LIVE_EVENT';
+      event: LiveActivityEvent;
+    }
+  | {
+      type: 'ADMIN_NOTIFICATION';
+      notification: AdminNotification;
+    }
+  | {
+      type: 'PARTICIPATION_UPDATED';
+      canParticipate: boolean;
+      reason: string;
+    }
+  | {
+      type: 'ANNOUNCEMENT_PUBLISHED';
+      announcement: AnnouncementItem;
     }
   | {
       type: 'SESSION_REVOKED';

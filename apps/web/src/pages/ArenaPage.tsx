@@ -15,7 +15,7 @@ import type { GameResultRecord } from '@wheel-platform/shared';
 import { useAuth } from '../context/AuthContext';
 import { useGameSync } from '../context/GameSyncContext';
 import { useToast } from '../context/ToastContext';
-import { apiFetch } from '../services/api';
+import { apiFetch, formatActionableError } from '../services/api';
 import { NumberWheel } from '../features/game/NumberWheel';
 import { FairnessModal } from '../features/game/FairnessModal';
 import { AdSlot } from '../features/advertisements/AdSlot';
@@ -94,6 +94,7 @@ export const ArenaPage: React.FC = () => {
 
   const secondsLeft = Math.ceil(remainingMs / 1000);
   const isBettingOpen = round?.status === 'BETTING_OPEN';
+  const canUserParticipate = user ? user.canParticipate !== false : true;
 
   const handleNumberClick = async (num: number) => {
     if (!user) {
@@ -101,6 +102,14 @@ export const ArenaPage: React.FC = () => {
         title: 'Sign in required',
         message: 'Sign in with a free demo account to submit predictions.',
         variant: 'info',
+      });
+      return;
+    }
+    if (!canUserParticipate) {
+      pushToast({
+        title: 'Participation Restricted',
+        message: user.participationNote || 'Your participation is currently disabled by an administrator.',
+        variant: 'error',
       });
       return;
     }
@@ -140,7 +149,7 @@ export const ArenaPage: React.FC = () => {
     } catch (err) {
       pushToast({
         title: 'Prediction Rejected',
-        message: err instanceof Error ? err.message : 'Unable to submit prediction',
+        message: formatActionableError(err),
         variant: 'error',
       });
     } finally {
@@ -211,6 +220,16 @@ export const ArenaPage: React.FC = () => {
         >
           <AlertTriangle className="h-4 w-4 text-amber-300" />
           MANUAL DEMO RESULT MODE ACTIVE — ISOLATED DEMO SANDBOX ONLY (NOT RANDOM)
+        </div>
+      )}
+
+      {user && !canUserParticipate && (
+        <div
+          data-testid="participation-blocked-banner"
+          className="flex items-center justify-center gap-2 rounded-xl border border-red-500/50 bg-red-950/75 px-4 py-2 text-center text-xs font-semibold text-red-200"
+        >
+          <Lock className="h-4 w-4 text-red-300" />
+          Participation is disabled for your account{user.participationNote ? `: ${user.participationNote}` : '.'}
         </div>
       )}
 
@@ -439,7 +458,7 @@ export const ArenaPage: React.FC = () => {
             return (
               <button
                 key={num}
-                disabled={!enabled || !isBettingOpen || busy}
+                disabled={!enabled || !isBettingOpen || !canUserParticipate || busy}
                 onClick={() => void handleNumberClick(num)}
                 data-testid={`number-btn-${num}`}
                 className={`group relative flex h-14 flex-col items-center justify-center rounded-full border-2 font-display text-xl font-bold shadow-lg transition-all sm:h-16 ${

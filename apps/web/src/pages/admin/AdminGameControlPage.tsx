@@ -12,7 +12,7 @@ import {
 import type { GameConfig, PlayerPrediction, PublicGameRound } from '@wheel-platform/shared';
 import { useGameSync } from '../../context/GameSyncContext';
 import { useToast } from '../../context/ToastContext';
-import { apiFetch } from '../../services/api';
+import { apiFetch, formatActionableError } from '../../services/api';
 
 export const AdminGameControlPage: React.FC = () => {
   const { round, config, remainingMs } = useGameSync();
@@ -57,8 +57,8 @@ export const AdminGameControlPage: React.FC = () => {
       void queryClient.invalidateQueries({ queryKey: ['admin-current-activity'] });
     } catch (err) {
       pushToast({
-        title: 'Control Failed',
-        message: err instanceof Error ? err.message : 'Unable to execute command',
+        title: 'Control Command Rejected',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }
@@ -97,8 +97,8 @@ export const AdminGameControlPage: React.FC = () => {
       });
     } catch (err) {
       pushToast({
-        title: 'Save Failed',
-        message: err instanceof Error ? err.message : 'Invalid configuration',
+        title: 'Unable to Save Game Configuration',
+        message: formatActionableError(err),
         variant: 'error',
       });
     } finally {
@@ -128,7 +128,7 @@ export const AdminGameControlPage: React.FC = () => {
     } catch (err) {
       pushToast({
         title: 'Manual Override Rejected',
-        message: err instanceof Error ? err.message : 'Unable to apply manual result',
+        message: formatActionableError(err),
         variant: 'error',
       });
     }

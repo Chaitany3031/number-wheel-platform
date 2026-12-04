@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import type {
   Advertisement,
   AnnouncementItem,
@@ -8,11 +7,16 @@ import type {
   PlatformSettings,
   PointTransaction,
 } from '@wheel-platform/shared';
-import { withTransaction } from './database.js';
+import {
+  parseJsonField,
+  toIsoString,
+  toNullableIsoString,
+  type DbClient,
+} from './dbClient.js';
 import { AppError } from './userRepo.js';
 
-export function getPlatformSettings(db: DatabaseSync): PlatformSettings {
-  const r = db.prepare('SELECT * FROM platform_settings LIMIT 1').get() as Record<string, unknown>;
+export async function getPlatformSettings(db: DbClient): Promise<PlatformSettings> {
+  const r = (await db.get<Record<string, unknown>>('SELECT * FROM platform_settings LIMIT 1'))!;
   return {
     id: String(r.id),
     platformName: String(r.platform_name),
@@ -32,21 +36,22 @@ export function getPlatformSettings(db: DatabaseSync): PlatformSettings {
     termsUrl: String(r.terms_url ?? '/terms'),
     privacyUrl: String(r.privacy_url ?? '/privacy'),
     footerContent: String(r.footer_content ?? ''),
-    socialLinks: JSON.parse(String(r.social_links_json ?? '{}')) as Record<string, string>,
+    socialLinks: parseJsonField<Record<string, string>>(r.social_links_json, {}),
     allowConcurrentSessions: Boolean(r.allow_concurrent_sessions),
   };
 }
 
-export function updatePlatformSettings(
-  db: DatabaseSync,
+export async function updatePlatformSettings(
+  db: DbClient,
   adminId: string,
   patch: Partial<PlatformSettings>,
   ipAddress?: string
-): PlatformSettings {
-  return withTransaction(db, () => {
-    const cur = getPlatformSettings(db);
+): Promise<PlatformSettings> {
+  return db.withTransaction(async () => {
+    const cur = await getPlatformSettings(db);
     const now = new Date().toISOString();
-    db.prepare(`
+    await db.run(
+      `
       UPDATE platform_settings SET
         platform_name = ?,
         platform_logo_url = ?,
@@ -69,43 +74,51 @@ export function updatePlatformSettings(
         allow_concurrent_sessions = ?,
         updated_at = ?
       WHERE id = ?
-    `).run(
-      patch.platformName ?? cur.platformName,
-      patch.platformLogoUrl ?? cur.platformLogoUrl,
-      patch.faviconUrl ?? cur.faviconUrl,
-      patch.primaryColor ?? cur.primaryColor,
-      patch.accentColor ?? cur.accentColor,
-      patch.backgroundStyle ?? cur.backgroundStyle,
-      patch.gameTitle ?? cur.gameTitle,
-      patch.gameDescription ?? cur.gameDescription,
-      patch.supportEmail ?? cur.supportEmail,
-      patch.supportTelegramUrl ?? cur.supportTelegramUrl,
-      (patch.registrationEnabled ?? cur.registrationEnabled) ? 1 : 0,
-      (patch.loginEnabled ?? cur.loginEnabled) ? 1 : 0,
-      (patch.maintenanceMode ?? cur.maintenanceMode) ? 1 : 0,
-      patch.announcementBanner ?? cur.announcementBanner,
-      patch.termsUrl ?? cur.termsUrl,
-      patch.privacyUrl ?? cur.privacyUrl,
-      patch.footerContent ?? cur.footerContent,
-      JSON.stringify(patch.socialLinks ?? cur.socialLinks),
-      (patch.allowConcurrentSessions ?? cur.allowConcurrentSessions) ? 1 : 0,
-      now,
-      cur.id
+    `,
+      [
+        patch.platformName ?? cur.platformName,
+        patch.platformLogoUrl ?? cur.platformLogoUrl,
+        patch.faviconUrl ?? cur.faviconUrl,
+        patch.primaryColor ?? cur.primaryColor,
+        patch.accentColor ?? cur.accentColor,
+        patch.backgroundStyle ?? cur.backgroundStyle,
+        patch.gameTitle ?? cur.gameTitle,
+        patch.gameDescription ?? cur.gameDescription,
+        patch.supportEmail ?? cur.supportEmail,
+        patch.supportTelegramUrl ?? cur.supportTelegramUrl,
+        patch.registrationEnabled ?? cur.registrationEnabled,
+        patch.loginEnabled ?? cur.loginEnabled,
+        patch.maintenanceMode ?? cur.maintenanceMode,
+        patch.announcementBanner ?? cur.announcementBanner,
+        patch.termsUrl ?? cur.termsUrl,
+        patch.privacyUrl ?? cur.privacyUrl,
+        patch.footerContent ?? cur.footerContent,
+        JSON.stringify(patch.socialLinks ?? cur.socialLinks),
+        patch.allowConcurrentSessions ?? cur.allowConcurrentSessions,
+        now,
+        cur.id,
+      ]
     );
 
-    db.prepare(`
-      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-      VALUES (?, ?, 'PLATFORM_SETTINGS_UPDATED', 'platform_settings', ?, 'Updated platform settings', ?, ?, ?)
-    `).run(crypto.randomUUID(), adminId, cur.id, JSON.stringify(patch), ipAddress ?? null, now);
+    await insertAuditLog(
+      db,
+      adminId,
+      'PLATFORM_SETTINGS_UPDATED',
+      'platform_settings',
+      cur.id,
+      'Updated platform settings',
+      patch as Record<string, unknown>,
+      ipAddress
+    );
 
     return getPlatformSettings(db);
   });
 }
 
-export function listAdvertisements(db: DatabaseSync, onlyActive = false): Advertisement[] {
-  const rows = db
-    .prepare('SELECT * FROM advertisements ORDER BY priority DESC, created_at DESC')
-    .all() as Array<Record<string, unknown>>;
+export async function listAdvertisements(db: DbClient, onlyActive = false): Promise<Advertisement[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    'SELECT * FROM advertisements ORDER BY priority DESC, created_at DESC'
+  );
 
   const nowMs = Date.now();
   return rows
@@ -119,10 +132,10 @@ export function listAdvertisements(db: DatabaseSync, onlyActive = false): Advert
       placement: r.placement as Advertisement['placement'],
       isEnabled: Boolean(r.is_enabled),
       priority: Number(r.priority),
-      startsAt: r.starts_at ? String(r.starts_at) : null,
-      endsAt: r.ends_at ? String(r.ends_at) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
+      startsAt: toNullableIsoString(r.starts_at),
+      endsAt: toNullableIsoString(r.ends_at),
+      createdAt: toIsoString(r.created_at),
+      updatedAt: toIsoString(r.updated_at),
     }))
     .filter((ad) => {
       if (!onlyActive) return true;
@@ -133,98 +146,100 @@ export function listAdvertisements(db: DatabaseSync, onlyActive = false): Advert
     });
 }
 
-export function upsertAdvertisement(
-  db: DatabaseSync,
+export async function upsertAdvertisement(
+  db: DbClient,
   adminId: string,
   input: Omit<Advertisement, 'id' | 'createdAt' | 'updatedAt'>,
   id?: string,
   ipAddress?: string
-): Advertisement {
-  return withTransaction(db, () => {
+): Promise<Advertisement> {
+  return db.withTransaction(async () => {
     const now = new Date().toISOString();
     const targetId = id ?? crypto.randomUUID();
     if (id) {
-      const existing = db.prepare('SELECT id FROM advertisements WHERE id = ?').get(id);
+      const existing = await db.get('SELECT id FROM advertisements WHERE id = ?', [id]);
       if (!existing) throw new AppError(404, 'AD_NOT_FOUND', 'Advertisement not found');
-      db.prepare(`
+      await db.run(
+        `
         UPDATE advertisements SET
           title = ?, description = ?, image_url = ?, video_url = ?, destination_url = ?,
           placement = ?, is_enabled = ?, priority = ?, starts_at = ?, ends_at = ?, updated_at = ?
         WHERE id = ?
-      `).run(
-        input.title,
-        input.description,
-        input.imageUrl || null,
-        input.videoUrl || null,
-        input.destinationUrl || null,
-        input.placement,
-        input.isEnabled ? 1 : 0,
-        input.priority,
-        input.startsAt ?? null,
-        input.endsAt ?? null,
-        now,
-        id
+      `,
+        [
+          input.title,
+          input.description,
+          input.imageUrl || null,
+          input.videoUrl || null,
+          input.destinationUrl || null,
+          input.placement,
+          input.isEnabled,
+          input.priority,
+          input.startsAt ?? null,
+          input.endsAt ?? null,
+          now,
+          id,
+        ]
       );
     } else {
-      db.prepare(`
+      await db.run(
+        `
         INSERT INTO advertisements (
           id, title, description, image_url, video_url, destination_url,
           placement, is_enabled, priority, starts_at, ends_at, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        targetId,
-        input.title,
-        input.description,
-        input.imageUrl || null,
-        input.videoUrl || null,
-        input.destinationUrl || null,
-        input.placement,
-        input.isEnabled ? 1 : 0,
-        input.priority,
-        input.startsAt ?? null,
-        input.endsAt ?? null,
-        now,
-        now
+      `,
+        [
+          targetId,
+          input.title,
+          input.description,
+          input.imageUrl || null,
+          input.videoUrl || null,
+          input.destinationUrl || null,
+          input.placement,
+          input.isEnabled,
+          input.priority,
+          input.startsAt ?? null,
+          input.endsAt ?? null,
+          now,
+          now,
+        ]
       );
     }
 
-    db.prepare(`
-      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-      VALUES (?, ?, ?, 'advertisement', ?, 'Admin advertisement upsert', ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
+    await insertAuditLog(
+      db,
       adminId,
       id ? 'AD_UPDATED' : 'AD_CREATED',
+      'advertisement',
       targetId,
-      JSON.stringify({ title: input.title, placement: input.placement, isEnabled: input.isEnabled }),
-      ipAddress ?? null,
-      now
+      'Admin advertisement upsert',
+      { title: input.title, placement: input.placement, isEnabled: input.isEnabled },
+      ipAddress
     );
 
-    return listAdvertisements(db, false).find((a) => a.id === targetId)!;
+    const all = await listAdvertisements(db, false);
+    return all.find((a) => a.id === targetId)!;
   });
 }
 
-export function deleteAdvertisement(
-  db: DatabaseSync,
+export async function deleteAdvertisement(
+  db: DbClient,
   adminId: string,
   id: string,
   ipAddress?: string
-): void {
-  withTransaction(db, () => {
-    const info = db.prepare('DELETE FROM advertisements WHERE id = ?').run(id);
+): Promise<void> {
+  await db.withTransaction(async () => {
+    const info = await db.run('DELETE FROM advertisements WHERE id = ?', [id]);
     if (info.changes === 0) throw new AppError(404, 'AD_NOT_FOUND', 'Advertisement not found');
-    db.prepare(`
-      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-      VALUES (?, ?, 'AD_DELETED', 'advertisement', ?, 'Deleted advertisement', '{}', ?, ?)
-    `).run(crypto.randomUUID(), adminId, id, ipAddress ?? null, new Date().toISOString());
+    await insertAuditLog(db, adminId, 'AD_DELETED', 'advertisement', id, 'Deleted advertisement', {}, ipAddress);
   });
 }
 
-export function listAuthProviders(db: DatabaseSync): AuthProviderConfig[] {
-  const rows = db
-    .prepare('SELECT provider_key, display_name, is_enabled, is_configured FROM authentication_providers ORDER BY provider_key')
-    .all() as Array<Record<string, unknown>>;
+export async function listAuthProviders(db: DbClient): Promise<AuthProviderConfig[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    'SELECT provider_key, display_name, is_enabled, is_configured FROM authentication_providers ORDER BY provider_key'
+  );
   return rows.map((r) => ({
     providerKey: String(r.provider_key),
     displayName: String(r.display_name),
@@ -233,19 +248,20 @@ export function listAuthProviders(db: DatabaseSync): AuthProviderConfig[] {
   }));
 }
 
-export function toggleAuthProvider(
-  db: DatabaseSync,
+export async function toggleAuthProvider(
+  db: DbClient,
   adminId: string,
   providerKey: string,
   isEnabled: boolean,
   ipAddress?: string
-): AuthProviderConfig[] {
-  return withTransaction(db, () => {
-    const existing = db
-      .prepare('SELECT * FROM authentication_providers WHERE provider_key = ?')
-      .get(providerKey) as { is_configured: number } | undefined;
+): Promise<AuthProviderConfig[]> {
+  return db.withTransaction(async () => {
+    const existing = await db.get<{ is_configured: boolean | number }>(
+      'SELECT is_configured FROM authentication_providers WHERE provider_key = ?',
+      [providerKey]
+    );
     if (!existing) throw new AppError(404, 'PROVIDER_NOT_FOUND', 'Authentication provider not found');
-    if (isEnabled && existing.is_configured === 0) {
+    if (isEnabled && !existing.is_configured) {
       throw new AppError(
         400,
         'PROVIDER_NOT_CONFIGURED',
@@ -253,65 +269,72 @@ export function toggleAuthProvider(
       );
     }
     const now = new Date().toISOString();
-    db.prepare('UPDATE authentication_providers SET is_enabled = ?, updated_at = ? WHERE provider_key = ?').run(
-      isEnabled ? 1 : 0,
-      now,
-      providerKey
+    await db.run(
+      'UPDATE authentication_providers SET is_enabled = ?, updated_at = ? WHERE provider_key = ?',
+      [isEnabled, now, providerKey]
     );
-    db.prepare(`
-      INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-      VALUES (?, ?, 'AUTH_PROVIDER_TOGGLED', 'auth_provider', ?, 'Toggled auth method', ?, ?, ?)
-    `).run(crypto.randomUUID(), adminId, providerKey, JSON.stringify({ isEnabled }), ipAddress ?? null, now);
+    await insertAuditLog(
+      db,
+      adminId,
+      'AUTH_PROVIDER_TOGGLED',
+      'auth_provider',
+      providerKey,
+      'Toggled auth method',
+      { isEnabled },
+      ipAddress
+    );
 
     return listAuthProviders(db);
   });
 }
 
-export function listAnnouncements(db: DatabaseSync, onlyActive = false): AnnouncementItem[] {
+export async function listAnnouncements(db: DbClient, onlyActive = false): Promise<AnnouncementItem[]> {
   const sql = onlyActive
-    ? 'SELECT * FROM announcements WHERE is_active = 1 ORDER BY created_at DESC'
+    ? 'SELECT * FROM announcements WHERE is_active = TRUE ORDER BY created_at DESC'
     : 'SELECT * FROM announcements ORDER BY created_at DESC';
-  const rows = db.prepare(sql).all() as Array<Record<string, unknown>>;
+  const rows = await db.query<Record<string, unknown>>(sql);
   return rows.map((r) => ({
     id: String(r.id),
     title: String(r.title),
     message: String(r.message),
     severity: r.severity as AnnouncementItem['severity'],
     isActive: Boolean(r.is_active),
-    startsAt: r.starts_at ? String(r.starts_at) : null,
-    endsAt: r.ends_at ? String(r.ends_at) : null,
-    createdAt: String(r.created_at),
+    startsAt: toNullableIsoString(r.starts_at),
+    endsAt: toNullableIsoString(r.ends_at),
+    createdAt: toIsoString(r.created_at),
   }));
 }
 
-export function createAnnouncement(
-  db: DatabaseSync,
+export async function createAnnouncement(
+  db: DbClient,
   adminId: string,
   input: { title: string; message: string; severity: 'info' | 'warning' | 'success'; isActive: boolean }
-): AnnouncementItem {
+): Promise<AnnouncementItem> {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO announcements (id, title, message, severity, is_active, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, input.title, input.message, input.severity, input.isActive ? 1 : 0, now, now);
-  db.prepare(`
-    INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, created_at)
-    VALUES (?, ?, 'ANNOUNCEMENT_CREATED', 'announcement', ?, ?, ?, ?)
-  `).run(crypto.randomUUID(), adminId, id, input.title, JSON.stringify(input), now);
-  return listAnnouncements(db, false).find((a) => a.id === id)!;
+  `,
+    [id, input.title, input.message, input.severity, input.isActive, now, now]
+  );
+  await insertAuditLog(db, adminId, 'ANNOUNCEMENT_CREATED', 'announcement', id, input.title, input);
+  const all = await listAnnouncements(db, false);
+  return all.find((a) => a.id === id)!;
 }
 
-export function listAuditLogs(db: DatabaseSync, limit = 100): AuditLogEntry[] {
-  const rows = db
-    .prepare(`
+export async function listAuditLogs(db: DbClient, limit = 100): Promise<AuditLogEntry[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    `
       SELECT l.*, p.username AS admin_username
       FROM admin_audit_logs l
       JOIN profiles p ON p.id = l.admin_id
       ORDER BY l.created_at DESC
       LIMIT ?
-    `)
-    .all(limit) as Array<Record<string, unknown>>;
+    `,
+    [limit]
+  );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -321,22 +344,31 @@ export function listAuditLogs(db: DatabaseSync, limit = 100): AuditLogEntry[] {
     targetType: String(r.target_type),
     targetId: r.target_id ? String(r.target_id) : null,
     reason: String(r.reason ?? ''),
-    payload: JSON.parse(String(r.payload_json ?? '{}')) as Record<string, unknown>,
+    previousValue: r.previous_value_json
+      ? parseJsonField<Record<string, unknown> | null>(r.previous_value_json, null)
+      : null,
+    newValue: r.new_value_json
+      ? parseJsonField<Record<string, unknown> | null>(r.new_value_json, null)
+      : null,
+    requestId: r.request_id ? String(r.request_id) : null,
+    success: r.success !== undefined && r.success !== null ? Boolean(r.success) : true,
+    payload: parseJsonField<Record<string, unknown>>(r.payload_json, {}),
     ipAddress: r.ip_address ? String(r.ip_address) : null,
-    createdAt: String(r.created_at),
+    createdAt: toIsoString(r.created_at),
   }));
 }
 
-export function listAllTransactionsForAdmin(db: DatabaseSync, limit = 100): PointTransaction[] {
-  const rows = db
-    .prepare(`
+export async function listAllTransactionsForAdmin(db: DbClient, limit = 100): Promise<PointTransaction[]> {
+  const rows = await db.query<Record<string, unknown>>(
+    `
       SELECT t.*, p.username
       FROM virtual_point_transactions t
       JOIN profiles p ON p.id = t.user_id
       ORDER BY t.created_at DESC
       LIMIT ?
-    `)
-    .all(limit) as Array<Record<string, unknown>>;
+    `,
+    [limit]
+  );
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -350,98 +382,119 @@ export function listAllTransactionsForAdmin(db: DatabaseSync, limit = 100): Poin
     referenceId: r.reference_id ? String(r.reference_id) : null,
     reversedTxId: r.reversed_tx_id ? String(r.reversed_tx_id) : null,
     createdBy: r.created_by ? String(r.created_by) : null,
-    createdAt: String(r.created_at),
+    createdAt: toIsoString(r.created_at),
   }));
 }
 
-export function getAdminOverviewMetrics(db: DatabaseSync, onlinePlayersCount: number) {
-  const usersAgg = db
-    .prepare(`
-      SELECT
-        COUNT(*) AS total_users,
-        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_users
-      FROM profiles
-    `)
-    .get() as { total_users: number; active_users: number };
+export async function getAdminOverviewMetrics(db: DbClient, onlinePlayersCount: number) {
+  const usersAgg = (await db.get<{ total_users: number; active_users: number }>(`
+    SELECT
+      COUNT(*) AS total_users,
+      SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_users
+    FROM profiles
+  `))!;
 
-  const walletAgg = db
-    .prepare(`
-      SELECT
-        COALESCE(SUM(total_issued), 0) AS total_issued,
-        COALESCE(SUM(balance), 0) AS circulating_points
-      FROM virtual_point_wallets
-    `)
-    .get() as { total_issued: number; circulating_points: number };
+  const walletAgg = (await db.get<{ total_issued: number; circulating_points: number }>(`
+    SELECT
+      COALESCE(SUM(total_issued), 0) AS total_issued,
+      COALESCE(SUM(balance), 0) AS circulating_points
+    FROM virtual_point_wallets
+  `))!;
 
-  const roundsAgg = db.prepare('SELECT COUNT(*) AS total_rounds FROM game_rounds').get() as {
-    total_rounds: number;
-  };
-  const predsAgg = db
-    .prepare("SELECT COUNT(*) AS total_predictions FROM player_predictions WHERE status != 'CANCELLED'")
-    .get() as { total_predictions: number };
-  const adsAgg = db
-    .prepare(`
-      SELECT COUNT(*) AS total_ads,
-             SUM(CASE WHEN is_enabled = 1 THEN 1 ELSE 0 END) AS active_ads
-      FROM advertisements
-    `)
-    .get() as { total_ads: number; active_ads: number };
+  const roundsAgg = (await db.get<{ total_rounds: number }>(
+    'SELECT COUNT(*) AS total_rounds FROM game_rounds'
+  ))!;
+  const predsAgg = (await db.get<{ total_predictions: number }>(
+    "SELECT COUNT(*) AS total_predictions FROM player_predictions WHERE status != 'CANCELLED'"
+  ))!;
+  const adsAgg = (await db.get<{ total_ads: number; active_ads: number }>(`
+    SELECT COUNT(*) AS total_ads,
+           SUM(CASE WHEN is_enabled = TRUE THEN 1 ELSE 0 END) AS active_ads
+    FROM advertisements
+  `))!;
 
-  const numberFrequency = db
-    .prepare(`
-      SELECT winning_number AS number, COUNT(*) AS count
-      FROM game_results
-      GROUP BY winning_number
-      ORDER BY winning_number ASC
-    `)
-    .all() as Array<{ number: number; count: number }>;
+  const numberFrequency = await db.query<{ number: number; count: number }>(`
+    SELECT winning_number AS number, COUNT(*) AS count
+    FROM game_results
+    GROUP BY winning_number
+    ORDER BY winning_number ASC
+  `);
 
-  const recentRoundsChart = db
-    .prepare(`
-      SELECT round_number AS roundNumber, winning_number AS winningNumber, total_staked AS totalStaked, total_payout AS totalPayout
-      FROM game_results
-      ORDER BY round_number DESC
-      LIMIT 12
-    `)
-    .all() as Array<{ roundNumber: number; winningNumber: number; totalStaked: number; totalPayout: number }>;
+  const recentRoundsChart = await db.query<{
+    roundNumber: number;
+    winningNumber: number;
+    totalStaked: number;
+    totalPayout: number;
+  }>(`
+    SELECT round_number AS "roundNumber", winning_number AS "winningNumber", total_staked AS "totalStaked", total_payout AS "totalPayout"
+    FROM game_results
+    ORDER BY round_number DESC
+    LIMIT 12
+  `);
 
   return {
-    totalUsers: usersAgg.total_users,
-    activeUsers: usersAgg.active_users,
+    totalUsers: Number(usersAgg.total_users),
+    activeUsers: Number(usersAgg.active_users ?? 0),
     onlinePlayers: onlinePlayersCount,
-    totalRounds: roundsAgg.total_rounds,
-    totalDemoPointsIssued: walletAgg.total_issued,
-    totalDemoPointsInCirculation: walletAgg.circulating_points,
-    totalPredictionsSubmitted: predsAgg.total_predictions,
-    adsSummary: { total: adsAgg.total_ads, active: adsAgg.active_ads ?? 0 },
-    numberFrequency,
-    recentRoundsChart: [...recentRoundsChart].reverse(),
-    recentAuditLogs: listAuditLogs(db, 10),
+    totalRounds: Number(roundsAgg.total_rounds),
+    totalDemoPointsIssued: Number(walletAgg.total_issued),
+    totalDemoPointsInCirculation: Number(walletAgg.circulating_points),
+    totalPredictionsSubmitted: Number(predsAgg.total_predictions),
+    adsSummary: { total: Number(adsAgg.total_ads), active: Number(adsAgg.active_ads ?? 0) },
+    numberFrequency: numberFrequency.map((n) => ({
+      number: Number(n.number),
+      count: Number(n.count),
+    })),
+    recentRoundsChart: [...recentRoundsChart]
+      .reverse()
+      .map((r) => ({
+        roundNumber: Number(r.roundNumber),
+        winningNumber: Number(r.winningNumber),
+        totalStaked: Number(r.totalStaked),
+        totalPayout: Number(r.totalPayout),
+      })),
+    recentAuditLogs: await listAuditLogs(db, 10),
   };
 }
 
-export function insertAuditLog(
-  db: DatabaseSync,
+export async function insertAuditLog(
+  db: DbClient,
   adminId: string,
   action: string,
   targetType: string,
   targetId: string | null,
   reason: string,
   payload: Record<string, unknown>,
-  ipAddress?: string
-): void {
-  db.prepare(`
-    INSERT INTO admin_audit_logs (id, admin_id, action, target_type, target_id, reason, payload_json, ip_address, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    crypto.randomUUID(),
-    adminId,
-    action,
-    targetType,
-    targetId,
-    reason,
-    JSON.stringify(payload),
-    ipAddress ?? null,
-    new Date().toISOString()
+  ipAddress?: string,
+  extra?: {
+    previousValue?: Record<string, unknown> | null;
+    newValue?: Record<string, unknown> | null;
+    requestId?: string | null;
+    success?: boolean;
+  }
+): Promise<void> {
+  await db.run(
+    `
+    INSERT INTO admin_audit_logs (
+      id, admin_id, action, target_type, target_id, reason, payload_json,
+      previous_value_json, new_value_json, request_id, success, ip_address, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+    [
+      crypto.randomUUID(),
+      adminId,
+      action,
+      targetType,
+      targetId,
+      reason,
+      JSON.stringify(payload),
+      extra?.previousValue ? JSON.stringify(extra.previousValue) : null,
+      extra?.newValue ? JSON.stringify(extra.newValue) : null,
+      extra?.requestId ?? null,
+      extra?.success !== false,
+      ipAddress ?? null,
+      new Date().toISOString(),
+    ]
   );
 }
