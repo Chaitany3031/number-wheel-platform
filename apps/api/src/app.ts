@@ -44,28 +44,32 @@ export async function createPlatformServer(opts?: {
   app.disable('x-powered-by');
   app.use(securityHeaders);
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (env.corsOrigin.includes('*') || env.corsOrigin.includes(origin)) {
-          return callback(null, true);
+    cors((req, callback) => {
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      if (!origin) return callback(null, { origin: true, credentials: true });
+
+      // Always allow same-origin requests (e.g. browser POST from the deployed host itself)
+      if (host && (origin === `https://${host}` || origin === `http://${host}`)) {
+        return callback(null, { origin: true, credentials: true });
+      }
+      if (env.corsOrigin.includes('*') || env.corsOrigin.includes(origin)) {
+        return callback(null, { origin: true, credentials: true });
+      }
+      // Support wildcard origin entries such as https://*.vercel.app
+      for (const allowed of env.corsOrigin) {
+        if (allowed.includes('*')) {
+          const regex = new RegExp(
+            '^' + allowed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*') + '$'
+          );
+          if (regex.test(origin)) return callback(null, { origin: true, credentials: true });
         }
-        // Support wildcard origin entries such as https://*.vercel.app
-        for (const allowed of env.corsOrigin) {
-          if (allowed.includes('*')) {
-            const regex = new RegExp(
-              '^' + allowed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*') + '$'
-            );
-            if (regex.test(origin)) return callback(null, true);
-          }
-        }
-        // Allow localhost / 127.0.0.1 dev ports seamlessly
-        if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-          return callback(null, true);
-        }
-        return callback(new Error('Origin not allowed by CORS'));
-      },
-      credentials: true,
+      }
+      // Allow localhost / 127.0.0.1 dev ports seamlessly
+      if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        return callback(null, { origin: true, credentials: true });
+      }
+      return callback(new Error('Origin not allowed by CORS'));
     })
   );
   app.use(express.json({ limit: '256kb' }));

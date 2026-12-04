@@ -24,6 +24,19 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     return;
   }
 
+  if (
+    err instanceof SyntaxError ||
+    (typeof err === 'object' && err !== null && 'statusCode' in err && (err as { statusCode?: number }).statusCode === 400)
+  ) {
+    res.status(400).json({
+      error: {
+        code: 'INVALID_JSON',
+        message: 'Invalid JSON request body',
+      },
+    });
+    return;
+  }
+
   console.error('[API Error]', err);
   res.status(500).json({
     error: {
